@@ -66,12 +66,16 @@ struct ReaderWindowView: View {
                    message: { Text(session.loadError ?? "") })
     }
 
+    // The column closures are hosted separately by NavigationSplitView; a `session.hasDocument`
+    // read inside them isn't reliably tracked by this body, so a doc could load (title and
+    // toolbar update) while the detail column stayed on the bookshelf. Each column is its own
+    // View so it owns the observation of `hasDocument`.
     private var splitView: some View {
         NavigationSplitView(columnVisibility: sidebarVisibility) {
-            sidebarColumn
+            ReaderSidebarColumn(session: session)
                 .navigationSplitViewColumnWidth(min: 180, ideal: 240, max: 420)
         } detail: {
-            detailColumn
+            ReaderDetailColumn(session: session)
         }
     }
 
@@ -85,31 +89,12 @@ struct ReaderWindowView: View {
         ReaderToolbar(session: session)
     }
 
-    @ViewBuilder
-    private var sidebarColumn: some View {
-        if session.hasDocument {
-            SidebarView(session: session)
-        } else {
-            // Empty placeholder so the split view structure stays stable even before a doc loads.
-            Color.clear
-        }
-    }
-
-    @ViewBuilder
-    private var detailColumn: some View {
-        if session.hasDocument {
-            ReaderView(session: session)
-        } else {
-            EmptyDocumentView(session: session)
-        }
-    }
-
     private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
-        Binding<NavigationSplitViewVisibility>(
-            get: {
-                let shown = session.hasDocument && session.isSidebarVisible
-                return shown ? .all : .detailOnly
-            },
+        // Read here (during body) rather than in `get`, which NavigationSplitView calls lazily
+        // outside this body's observation scope — same staleness as the column contents.
+        let shown = session.hasDocument && session.isSidebarVisible
+        return Binding<NavigationSplitViewVisibility>(
+            get: { shown ? .all : .detailOnly },
             set: { newValue in
                 session.isSidebarVisible = (newValue != .detailOnly)
             }
@@ -213,6 +198,31 @@ struct ReaderWindowView: View {
             entry: preview.entry,
             ownerWindow: session.pdfView?.window
         )
+    }
+}
+
+private struct ReaderSidebarColumn: View {
+    let session: DocumentSession
+
+    var body: some View {
+        if session.hasDocument {
+            SidebarView(session: session)
+        } else {
+            // Empty placeholder so the split view structure stays stable even before a doc loads.
+            Color.clear
+        }
+    }
+}
+
+private struct ReaderDetailColumn: View {
+    let session: DocumentSession
+
+    var body: some View {
+        if session.hasDocument {
+            ReaderView(session: session)
+        } else {
+            EmptyDocumentView(session: session)
+        }
     }
 }
 
