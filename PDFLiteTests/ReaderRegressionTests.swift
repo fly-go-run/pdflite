@@ -23,11 +23,13 @@ final class ReaderRegressionTests: XCTestCase {
         try FileManager.default.removeItem(at: directory)
     }
 
-    private func session(database: Database? = nil) -> DocumentSession {
+    private func session(database: Database? = nil,
+                         didFindMissingFile: @escaping (URL) -> Void = { _ in }) -> DocumentSession {
         let database = database ?? Database(url: directory.appendingPathComponent(UUID().uuidString + ".sqlite"))
         let session = DocumentSession(documentRepository: DocumentRepository(database: database),
                                       annotationRepository: AnnotationRepository(database: database),
-                                      didOpenDocument: { _ in })
+                                      didOpenDocument: { _ in },
+                                      didFindMissingFile: didFindMissingFile)
         sessions.append(session)
         return session
     }
@@ -116,6 +118,61 @@ final class ReaderRegressionTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertTrue(reader.canAcceptOpen)
         XCTAssertFalse(reader.hasDocument)
+    }
+
+    func testClosingOrReplacingDocumentBumpsSelectionRevision() async throws {
+        // The floating selection panel refreshes only on selectionRevision; clearing the
+        // selection without bumping it left the card floating over the bookshelf.
+        let reader = session()
+        reader.openDocument(url: try pdf("first"))
+        try await waitUntil { reader.hasDocument }
+
+        func select() throws {
+            let page = try XCTUnwrap(reader.document?.page(at: 0))
+            reader.handleSelectionChanged(SelectionSnapshot(pages: [PageSelection(
+                pageIndex: 0, page: page, lineRects: [CGRect(x: 60, y: 760, width: 100, height: 20)], text: "Anchor"
+            )], rawText: "Anchor"))
+        }
+
+        try select()
+        var revision = reader.selectionRevision
+        let second = try pdf("second")
+        reader.openDocument(url: second)
+        try await waitUntil { reader.fileURL == second.standardizedFileURL }
+        XCTAssertFalse(reader.hasSelection)
+        XCTAssertGreaterThan(reader.selectionRevision, revision)
+
+        try select()
+        revision = reader.selectionRevision
+        reader.closeDocument()
+        XCTAssertFalse(reader.hasSelection)
+        XCTAssertGreaterThan(reader.selectionRevision, revision)
+    }
+
+    func testMissingFileOpenIsReportedForRecentsCleanup() {
+        var reported: [URL] = []
+        let reader = session(didFindMissingFile: { reported.append($0) })
+        let missing = directory.appendingPathComponent("gone.pdf")
+        reader.openDocument(url: missing)
+        XCTAssertNotNil(reader.loadError)
+        XCTAssertEqual(reported, [missing])
+        XCTAssertTrue(reader.canAcceptOpen)
+    }
+
+    func testRecentFilesRemoveByURLMatchesStandardizedPath() throws {
+        let suite = "RecentFilesTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let recents = RecentFilesService(defaults: defaults)
+        let kept = try pdf("kept")
+        let gone = try pdf("gone")
+        recents.add(kept)
+        recents.add(gone)
+
+        recents.remove(url: directory.appendingPathComponent("sub/../gone.pdf"))
+        XCTAssertEqual(recents.recentFiles.map(\.url), [kept.standardizedFileURL])
+        // Reloaded from storage, not just in memory.
+        XCTAssertEqual(RecentFilesService(defaults: defaults).recentFiles.map(\.url), [kept.standardizedFileURL])
     }
 
     func testEphemeralDatabaseIsVisibleAndDoesNotEnableHighlights() async throws {

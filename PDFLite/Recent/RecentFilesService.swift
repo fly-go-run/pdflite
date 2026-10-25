@@ -56,7 +56,12 @@ final class RecentFilesService {
     }
 
     func remove(_ recent: RecentFile) {
-        let canonical = recent.url.standardizedFileURL
+        remove(url: recent.url)
+    }
+
+    func remove(url: URL) {
+        let canonical = url.standardizedFileURL
+        guard recentFiles.contains(where: { $0.url.standardizedFileURL == canonical }) else { return }
         recentFiles.removeAll { $0.url.standardizedFileURL == canonical }
         save()
     }

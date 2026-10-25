@@ -56,6 +56,9 @@ final class DocumentSession {
     @ObservationIgnored private let documentRepository: DocumentRepository
     @ObservationIgnored private let annotationRepository: AnnotationRepository
     @ObservationIgnored private let didOpenDocument: (URL) -> Void
+    /// Called when an open is refused because the file is gone, so stale recents entries
+    /// (bookshelf cards, 最近打开 menu) don't fail the same way on every click.
+    @ObservationIgnored private let didFindMissingFile: (URL) -> Void
     /// Full-file content hash. Injectable so tests can hold the hash back and interleave view
     /// attachment with it, the ordering that decides whether a moved file's saved position lands.
     @ObservationIgnored private let fileHasher: @Sendable (URL) throws -> String
@@ -195,11 +198,13 @@ final class DocumentSession {
     init(documentRepository: DocumentRepository = .shared,
          annotationRepository: AnnotationRepository = .shared,
          didOpenDocument: @escaping (URL) -> Void = { RecentFilesService.shared.add($0) },
+         didFindMissingFile: @escaping (URL) -> Void = { RecentFilesService.shared.remove(url: $0) },
          fileHasher: @escaping @Sendable (URL) throws -> String = { try FileHash.sha256(of: $0) },
          documentParser: @escaping @Sendable (URL) -> ParsedDocument? = { ParsedDocument.parse(url: $0) }) {
         self.documentRepository = documentRepository
         self.annotationRepository = annotationRepository
         self.didOpenDocument = didOpenDocument
+        self.didFindMissingFile = didFindMissingFile
         self.fileHasher = fileHasher
         self.documentParser = documentParser
         search.onNavigate = { [weak self] selection in self?.navigateSearchResult(selection) }
@@ -217,6 +222,7 @@ final class DocumentSession {
 
         guard FileManager.default.fileExists(atPath: url.path) else {
             loadError = "文件不存在：\(url.path)"
+            didFindMissingFile(url)
             return
         }
 
@@ -325,7 +331,7 @@ final class DocumentSession {
         }
         search.clear()
         navigation.clear()
-        selection = nil
+        dropSelection()
         translation.reset()
 
         if let savedMode = provisional?.displayMode {
@@ -455,7 +461,7 @@ final class DocumentSession {
         referencePreview = nil
         autoSelectionActionTask?.cancel()
         autoSelectionActionTask = nil
-        selection = nil
+        dropSelection()
         search.clear()
         translation.reset()
         navigation.clear()
@@ -1012,6 +1018,14 @@ final class DocumentSession {
         selectionRevision += 1
 
         scheduleAutoSelectionActionIfNeeded(for: snapshot)
+    }
+
+    /// Clears the selection outside PDFKit's selection-changed path (document swap / close).
+    /// The floating panel refreshes only on `selectionRevision`, so a bare `selection = nil`
+    /// left the card floating over the bookshelf.
+    private func dropSelection() {
+        selection = nil
+        selectionRevision += 1
     }
 
     /// When the user has set a "划词后" auto-action, debounce it so we only fire once after the
