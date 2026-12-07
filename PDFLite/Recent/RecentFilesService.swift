@@ -8,6 +8,8 @@ struct RecentFile: Identifiable, Codable, Hashable {
 
     var id: String { url.standardizedFileURL.path }
     var displayName: String { RemoteDocumentLibrary.displayName(forFileName: url.lastPathComponent) }
+    /// The bookshelf card's title: `displayName` without the arXiv id and file-name underscores.
+    var shelfTitle: String { BookshelfTitle.clean(displayName) }
 
     init(url: URL, lastOpenedAt: Date = Date()) {
         self.url = url
@@ -90,5 +92,24 @@ final class RecentFilesService {
         } catch {
             logger.error("Failed to encode recent files: \(error.localizedDescription)")
         }
+    }
+}
+
+/// Turns a stored file name into a readable shelf title. Downloads are saved as
+/// "Title [2412.19437v2].pdf" and local files often as "Some_Paper_Name.pdf"; on a 130pt card
+/// the id and the underscores take the room the title needs.
+enum BookshelfTitle {
+    static func clean(_ name: String) -> String {
+        var title = name
+        if let match = title.wholeMatch(
+            of: #/(?<title>.*\S)\s*\[(?:arXiv[:\s]*)?\d{4}\.\d{4,5}(?:v\d+)?\]/#
+        ) {
+            title = String(match.output.title)
+        }
+        // Only a name with no spaces at all is a file-name style; leave "A_B and C" alone.
+        if !title.contains(" "), title.contains("_") {
+            title = title.split(separator: "_", omittingEmptySubsequences: true).joined(separator: " ")
+        }
+        return title
     }
 }

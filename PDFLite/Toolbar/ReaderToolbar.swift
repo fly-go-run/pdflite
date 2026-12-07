@@ -39,10 +39,11 @@ struct ReaderToolbar: ToolbarContent {
             .disabled(!session.navigation.canGoForward)
             .help(shortcuts.helpText("前进", for: .goForward))
         }
+        .hiddenOnBookshelf(!session.hasDocument)
 
         // Right side: display mode + highlight + search + translation inspector toggle.
         // Items stay mounted permanently (disabled instead of removed) so the toolbar layout
-        // never jumps when a selection appears.
+        // never jumps when a selection appears; on the bookshelf the whole group is hidden.
         ToolbarItemGroup(placement: .primaryAction) {
             Picker("", selection: $session.layoutSelection) {
                 Image(systemName: "doc.text").accessibilityLabel("单页连续").tag(ReaderLayoutSelection.singlePageContinuous)
@@ -81,6 +82,22 @@ struct ReaderToolbar: ToolbarContent {
             .disabled(!session.hasDocument)
             .accessibilityLabel("翻译面板")
             .help(shortcuts.helpText("翻译面板", for: .toggleInspector))
+        }
+        .hiddenOnBookshelf(!session.hasDocument)
+    }
+}
+
+private extension ToolbarContent {
+    /// Hide (not remove) reader-only items on the bookshelf, where they could only sit there
+    /// disabled. Removing them with `if` is what ReaderWindowView warns against: the window's
+    /// NSToolbar is built empty and macOS doesn't reliably add the items back. A hidden item
+    /// stays in the toolbar (NSToolbarItem.isHidden, macOS 15+); on 14 it shows disabled as before.
+    @ToolbarContentBuilder
+    func hiddenOnBookshelf(_ hidden: Bool) -> some ToolbarContent {
+        if #available(macOS 15.0, *) {
+            self.hidden(hidden)
+        } else {
+            self
         }
     }
 }

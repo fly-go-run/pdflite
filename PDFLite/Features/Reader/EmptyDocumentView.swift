@@ -16,9 +16,13 @@ struct EmptyDocumentView: View {
 
     var body: some View {
         ScrollView {
+            // The big empty state is for a first launch only. Once there is a shelf, it would
+            // open the window with "没有打开的 PDF" above the user's own papers; the open
+            // buttons move into the shelf's header instead.
             VStack(spacing: 28) {
-                hero
-                if !recentFiles.recentFiles.isEmpty {
+                if recentFiles.recentFiles.isEmpty {
+                    hero
+                } else {
                     bookshelf
                 }
             }
@@ -41,6 +45,15 @@ struct EmptyDocumentView: View {
                         Color.accentColor,
                         style: StrokeStyle(lineWidth: 2, dash: [6])
                     )
+                    .overlay {
+                        // The shelf has no standing drag hint; it appears here, when it applies.
+                        Text("松开以打开 PDF 或链接")
+                            .font(.callout)
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
+                    }
                     .padding(12)
                     .allowsHitTesting(false)
             }
@@ -137,14 +150,28 @@ struct EmptyDocumentView: View {
     }
 
     private var bookshelf: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("最近打开")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 8) {
+                Text("最近阅读")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                Button {
+                    session.presentOpenPanel()
+                } label: {
+                    Label("打开…", systemImage: "folder")
+                }
+                .help("打开 PDF (⌘O)")
+                Button {
+                    RemoteOpenPanelController.shared.show()
+                } label: {
+                    Label("从 URL 打开…", systemImage: "link")
+                }
+                .help("从 URL 打开 (⇧⌘O)")
+            }
             LazyVGrid(
                 columns: [GridItem(.adaptive(minimum: 130, maximum: 160), spacing: 24, alignment: .top)],
                 alignment: .leading,
-                spacing: 24
+                spacing: 28
             ) {
                 ForEach(recentFiles.recentFiles) { recent in
                     BookshelfCard(

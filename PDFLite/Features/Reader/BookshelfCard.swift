@@ -17,19 +17,36 @@ struct BookshelfCard: View {
         recent.lastOpenedAt > Date(timeIntervalSince1970: 0)
     }
 
+    private var progressPercent: Int? {
+        progress?.fraction.map { Int(($0 * 100).rounded()) }
+    }
+
+    /// "3 分钟前 · 30%": the bar on the cover says roughly where, this says how far.
+    private var metaLine: Text {
+        let percent = progressPercent.map { Text("\($0)%") }
+        guard hasTimestamp else { return percent ?? Text("") }
+        let time = Text(recent.lastOpenedAt, format: .relative(presentation: .named))
+        guard let percent else { return time }
+        return time + Text(" · ") + percent
+    }
+
     var body: some View {
         // A real Button (not onTapGesture) so the card is keyboard-focusable (Tab + Space/Return)
         // and reads as a proper element to VoiceOver.
         Button(action: openAction) {
             VStack(alignment: .leading, spacing: 6) {
                 cover
-                Text(recent.displayName)
+                // Two lines, cut at the end: a paper title is read from its start, and a
+                // middle cut used to keep the arXiv id while dropping the title.
+                Text(recent.shelfTitle)
                     .font(.system(size: 12))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(.primary)
-                if hasTimestamp {
-                    Text(recent.lastOpenedAt, format: .relative(presentation: .named))
+                if hasTimestamp || progressPercent != nil {
+                    metaLine
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
@@ -40,7 +57,7 @@ struct BookshelfCard: View {
         }
         .buttonStyle(.plain)
         .disabled(isOpeningDocument)
-        .accessibilityLabel("打开 \(recent.displayName)")
+        .accessibilityLabel("打开 \(recent.shelfTitle)")
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.15)) {
                 isHovering = hovering

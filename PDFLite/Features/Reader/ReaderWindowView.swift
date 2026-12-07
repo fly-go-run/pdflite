@@ -19,6 +19,8 @@ struct ReaderWindowView: View {
         // a stale "PDFLite" title.
         splitView
             .toolbar { toolbarContent }
+            // The sidebar can't open on the bookshelf, so its toggle would do nothing there.
+            .toolbar(removing: session.hasDocument ? nil : .sidebarToggle)
             .focusedSceneValue(\.documentSession, session)
             .background(WindowFocusBridge(session: session,
                                           title: session.title,
