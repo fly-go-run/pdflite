@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct EmptyDocumentView: View {
     @Bindable var session: DocumentSession
     @State private var recentFiles = RecentFilesService.shared
+    @State private var progressByPath: [String: DocumentRepository.ReadingProgress] = [:]
     @State private var isDropTargeted = false
     /// True once an open has been running longer than `openingIndicatorDelay`. Quick opens finish
     /// before this flips, so they never flash a spinner.
@@ -61,6 +62,20 @@ struct EmptyDocumentView: View {
             guard !Task.isCancelled else { return }
             setOpeningIndicator(true)
         }
+        .task(id: recentFiles.recentFiles.map(\.id)) {
+            await refreshReadingProgress()
+        }
+    }
+
+    private func refreshReadingProgress() async {
+        let urls = recentFiles.recentFiles.map(\.url)
+        guard !urls.isEmpty else {
+            progressByPath = [:]
+            return
+        }
+        let fetched = (try? await DocumentRepository.shared.readingProgress(forURLs: urls)) ?? [:]
+        guard !Task.isCancelled else { return }
+        progressByPath = fetched
     }
 
     /// Reduce Motion: flip the state without the fade.
@@ -134,6 +149,7 @@ struct EmptyDocumentView: View {
                 ForEach(recentFiles.recentFiles) { recent in
                     BookshelfCard(
                         recent: recent,
+                        progress: progressByPath[recent.id],
                         isOpeningDocument: session.openingURL != nil,
                         openAction: { DocumentOpener.requestOpen(url: recent.url, preferring: session) },
                         removeAction: { recentFiles.remove(recent) }

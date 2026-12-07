@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 /// sidebar configuration doesn't churn when toggling between empty and loaded states.
 struct ReaderView: View {
     @Bindable var session: DocumentSession
+    @State private var readerSettings = ReaderSettings.shared
     @State private var isDropTargeted = false
 
     var body: some View {
@@ -28,6 +29,11 @@ struct ReaderView: View {
                         }
                     }
 
+                if session.isOverviewGridActive {
+                    PageGridOverlayView(session: session)
+                        .transition(.opacity)
+                }
+
                 VStack(spacing: 8) {
                     if let notice = session.persistenceNotice {
                         noticeBanner(notice)
@@ -45,11 +51,12 @@ struct ReaderView: View {
                 PDFFloatingBar(session: session)
                     .padding(.bottom, 16)
             }
+            .animation(.easeOut(duration: 0.14), value: session.isOverviewGridActive)
 
             if session.isTranslationInspectorVisible {
-                Divider()
+                InspectorResizeDivider(width: $readerSettings.inspectorWidth)
                 TranslationInspector(session: session)
-                    .frame(width: 320)
+                    .frame(width: readerSettings.inspectorWidth)
                     .background {
                         NSColorBackground(color: .windowBackgroundColor)
                             .ignoresSafeArea(edges: .bottom)
@@ -140,68 +147,122 @@ struct PDFFloatingBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Button {
-                session.previousPage()
-            } label: {
-                Image(systemName: "chevron.left")
+            if session.isOverviewGridActive {
+                overviewBarContent
+            } else {
+                readingBarContent
             }
-            .buttonStyle(.borderless)
-            .disabled(!session.canGoPrevious)
-            .help("上一页")
-
-            pageInputField
-
-            Text("/ \(session.pageCount)")
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-
-            Button {
-                session.nextPage()
-            } label: {
-                Image(systemName: "chevron.right")
-            }
-            .buttonStyle(.borderless)
-            .disabled(!session.canGoNext)
-            .help("下一页")
-
-            Divider().frame(height: 14)
-
-            Button {
-                session.zoomOut()
-            } label: {
-                Image(systemName: "minus.magnifyingglass")
-            }
-            .buttonStyle(.borderless)
-            .help("缩小")
-
-            Text(zoomPercent)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .frame(minWidth: 44, alignment: .trailing)
-
-            Button {
-                session.zoomIn()
-            } label: {
-                Image(systemName: "plus.magnifyingglass")
-            }
-            .buttonStyle(.borderless)
-            .help("放大")
-
-            Button("适宽") {
-                session.fitWidth()
-            }
-            .buttonStyle(.borderless)
-            .help("适合宽度")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.2), radius: 8, y: 2)
+        // Avoid live `.ultraThinMaterial` backdrop blur directly over the scrolling PDFView:
+        // a crisp translucent surface eliminates 120 Hz WindowServer Gaussian blur re-sampling.
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.94), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.14), radius: 4, y: 1)
+    }
+
+    @ViewBuilder
+    private var overviewBarContent: some View {
+        Image(systemName: "square.grid.3x3")
+            .foregroundStyle(.secondary)
+            .font(.system(size: 12))
+
+        Text("第 \(session.currentPageIndex + 1) / \(session.pageCount) 页")
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+
+        Divider().frame(height: 14)
+
+        Button {
+            session.stepOverviewColumns(by: 1)
+        } label: {
+            Image(systemName: "minus.magnifyingglass")
+        }
+        .buttonStyle(.borderless)
+        .disabled(session.overviewColumnCount >= OverviewGridLayout.maxColumns)
+        .help("更多列（继续缩小）")
+
+        Text("\(session.overviewColumnCount) 栏")
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .frame(minWidth: 34, alignment: .center)
+
+        Button {
+            session.stepOverviewColumns(by: -1)
+        } label: {
+            Image(systemName: "plus.magnifyingglass")
+        }
+        .buttonStyle(.borderless)
+        .help("更少列（放大返回阅读）")
+
+        Divider().frame(height: 14)
+
+        Button("返回阅读") {
+            session.exitOverview(selectingPage: nil, restorePreOverviewScale: true)
+        }
+        .buttonStyle(.borderless)
+        .help("退出多栏总览 (Esc)")
+    }
+
+    @ViewBuilder
+    private var readingBarContent: some View {
+        Button {
+            session.previousPage()
+        } label: {
+            Image(systemName: "chevron.left")
+        }
+        .buttonStyle(.borderless)
+        .disabled(!session.canGoPrevious)
+        .help("上一页")
+
+        pageInputField
+
+        Text("/ \(session.pageCount)")
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+
+        Button {
+            session.nextPage()
+        } label: {
+            Image(systemName: "chevron.right")
+        }
+        .buttonStyle(.borderless)
+        .disabled(!session.canGoNext)
+        .help("下一页")
+
+        Divider().frame(height: 14)
+
+        Button {
+            session.zoomOut()
+        } label: {
+            Image(systemName: "minus.magnifyingglass")
+        }
+        .buttonStyle(.borderless)
+        .help("缩小")
+
+        Text(zoomPercent)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .frame(minWidth: 44, alignment: .trailing)
+
+        Button {
+            session.zoomIn()
+        } label: {
+            Image(systemName: "plus.magnifyingglass")
+        }
+        .buttonStyle(.borderless)
+        .help("放大")
+
+        Button("适宽") {
+            session.fitWidth()
+        }
+        .buttonStyle(.borderless)
+        .help("适合宽度")
     }
 
     private var zoomPercent: String {
-        "\(Int((session.scaleFactor * 100).rounded()))%"
+        "\(session.displayedZoomPercent)%"
     }
 
     private var pageInputField: some View {
@@ -238,5 +299,54 @@ struct PDFFloatingBar: View {
         let target = max(1, min(session.pageCount, n)) - 1
         session.goToPage(target)
         syncPageInput()
+    }
+}
+
+/// 1pt hairline separator with an invisible 7pt drag target to resize the right-side translation
+/// inspector smoothly (`ReaderSettings.inspectorWidthRange`).
+private struct InspectorResizeDivider: View {
+    @Binding var width: Double
+    @State private var dragStartWidth: Double?
+    @State private var isHovering = false
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(isHovering || dragStartWidth != nil
+                      ? Color.accentColor.opacity(0.45)
+                      : Color(nsColor: .separatorColor))
+                .frame(width: 1)
+        }
+        .frame(width: 7)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovering = hovering
+            if hovering {
+                NSCursor.resizeLeftRight.push()
+            } else {
+                NSCursor.pop()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    if dragStartWidth == nil {
+                        dragStartWidth = width
+                    }
+                    let base = dragStartWidth ?? width
+                    // Dragging left (negative translation.width) widens the right-side inspector.
+                    let candidate = base - Double(value.translation.width)
+                    let clamped = min(
+                        max(candidate, ReaderSettings.inspectorWidthRange.lowerBound),
+                        ReaderSettings.inspectorWidthRange.upperBound
+                    )
+                    if abs(clamped - width) >= 0.5 {
+                        width = clamped
+                    }
+                }
+                .onEnded { _ in
+                    dragStartWidth = nil
+                }
+        )
     }
 }

@@ -45,6 +45,14 @@ struct PDFKitRepresentable: NSViewRepresentable {
         }
         view.plainMouseDownHandler = { [weak coordinator = context.coordinator] in
             coordinator?.session?.dismissReferencePreview()
+            coordinator?.session?.dismissHighlightPreview()
+            coordinator?.session?.dismissFigurePreviewIfUnpinned()
+        }
+        view.highlightHoverHandler = { [weak coordinator = context.coordinator] hoverContext in
+            coordinator?.session?.handleHighlightHover(hoverContext)
+        }
+        view.zoomOutIntoOverviewHandler = { [weak coordinator = context.coordinator] trigger in
+            coordinator?.session?.enterOverviewFromZoom(trigger)
         }
         view.userInteractionHandler = { [weak coordinator = context.coordinator] in
             coordinator?.session?.noteUserNavigation()
@@ -71,6 +79,16 @@ struct PDFKitRepresentable: NSViewRepresentable {
 
         if view.displayMode != session.displayMode {
             view.displayMode = session.displayMode
+        }
+
+        let hoverablePages = session.hoverableHighlightPageIndexSet
+        if view.hoverableHighlightPages != hoverablePages {
+            view.hoverableHighlightPages = hoverablePages
+        }
+
+        let scrollSpeed = CGFloat(session.readerSettings.scrollSpeed)
+        if view.cachedScrollSpeed != scrollSpeed {
+            view.cachedScrollSpeed = scrollSpeed
         }
 
         session.restoreBridgeIfNeeded(in: view)
@@ -214,6 +232,20 @@ struct PDFKitRepresentable: NSViewRepresentable {
                ) {
                 return .preview
             }
+            // Second chance: Figure / Table hyperref link (e.g. "Figure 3" or "Figure " + "3") —
+            // show a crisp cropped floating preview instead of jumping away from the prose.
+            if let figureRef = FigurePreviewService.parseLinkReference(
+                linkText: context.linkText,
+                leadingContext: context.leadingContext
+            ),
+               let anchor = context.screenRect,
+               session.requestFigurePreview(
+                    reference: figureRef,
+                    destination: context.destination,
+                    anchor: anchor
+               ) {
+                return .preview
+            }
             // Otherwise behave like Smart Jump v0: record current page on the back stack and let
             // PDFKit follow the destination.
             session.recordInternalLinkNavigation(to: context.destination)
@@ -258,28 +290,42 @@ struct PDFKitRepresentable: NSViewRepresentable {
             // Finger just touched the trackpad (or grabbed the scroller): a user-driven scroll,
             // unlike the bounds changes PDFKit makes on its own while laying out.
             session?.noteUserNavigation()
-            // Direction unknown — warmup both sides at low priority.
-            session?.requestPageWarmup(direction: .both, delayMilliseconds: 60)
+            // Cancel background thumbnail warmup while scrolling so it never contends with
+            // PDFView's visible tile rasterization on the same PDFDocument.
+            session?.cancelActivePageWarmup()
         }
 
         @objc private func didEndLiveScroll(_ notification: Notification) {
-            // Finger lifted; momentum begins. Prefetch aggressively in the known direction so the
-            // pages momentum is about to reveal are already cached before they enter the viewport.
-            session?.requestPageWarmup(direction: lastScrollDirection, delayMilliseconds: 0)
+            // Finger lifted; momentum glide is still actively revealing tiles. Record the
+            // direction for idle warmup rather than starting background raster work mid-momentum.
+            session?.noteScrollDirection(lastScrollDirection)
         }
 
         func makeAnnotationContextMenu(for annotation: PDFAnnotation) -> NSMenu? {
             guard let session,
                   let groupId = session.annotationService?.groupId(for: annotation) else { return nil }
             let menu = NSMenu(title: "Annotation")
-            let deleteItem = NSMenuItem(
-                title: "删除高亮",
-                action: #selector(handleDelete(_:)),
-                keyEquivalent: ""
-            )
-            deleteItem.target = self
-            deleteItem.representedObject = groupId
-            menu.addItem(deleteItem)
+
+            if let item = session.highlights.first(where: { $0.groupId == groupId }),
+               item.hasTranslation {
+                let viewTrans = NSMenuItem(
+                    title: "在面板中查看译文",
+                    action: #selector(handleShowTranslation(_:)),
+                    keyEquivalent: ""
+                )
+                viewTrans.target = self
+                viewTrans.representedObject = groupId
+                menu.addItem(viewTrans)
+            } else {
+                let translateItem = NSMenuItem(
+                    title: "翻译此高亮",
+                    action: #selector(handleTranslateHighlight(_:)),
+                    keyEquivalent: ""
+                )
+                translateItem.target = self
+                translateItem.representedObject = groupId
+                menu.addItem(translateItem)
+            }
 
             let copyItem = NSMenuItem(
                 title: "复制原文",
@@ -290,7 +336,30 @@ struct PDFKitRepresentable: NSViewRepresentable {
             copyItem.representedObject = groupId
             menu.addItem(copyItem)
 
+            menu.addItem(.separator())
+
+            let deleteItem = NSMenuItem(
+                title: "删除高亮",
+                action: #selector(handleDelete(_:)),
+                keyEquivalent: ""
+            )
+            deleteItem.target = self
+            deleteItem.representedObject = groupId
+            menu.addItem(deleteItem)
+
             return menu
+        }
+
+        @objc private func handleShowTranslation(_ sender: NSMenuItem) {
+            guard let groupId = sender.representedObject as? String,
+                  let session,
+                  let item = session.highlights.first(where: { $0.groupId == groupId }) else { return }
+            session.showHighlightTranslationInInspector(item)
+        }
+
+        @objc private func handleTranslateHighlight(_ sender: NSMenuItem) {
+            guard let groupId = sender.representedObject as? String else { return }
+            session?.translateHighlight(groupId: groupId)
         }
 
         @objc private func handleDelete(_ sender: NSMenuItem) {

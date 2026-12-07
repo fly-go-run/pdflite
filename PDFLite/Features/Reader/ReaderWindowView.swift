@@ -3,8 +3,11 @@ import SwiftUI
 
 struct ReaderWindowView: View {
     @State private var session = DocumentSession()
+    @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
     @State private var panelController = SelectionPanelController()
     @State private var refPanel = ReferencePreviewPanelController()
+    @State private var highlightPanel = HighlightPreviewPanelController()
+    @State private var figurePanel = FigurePreviewPanelController()
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -37,11 +40,16 @@ struct ReaderWindowView: View {
                 DocumentOpener.register(session)
                 wirePanelActions()
                 wireRefPanelActions()
+                wireHighlightPanelActions()
+                wireFigurePanelActions()
+                syncSidebarVisibilityFromSession()
             }
             .onDisappear {
                 session.flushReadingState()
                 panelController.dismiss()
                 refPanel.dismiss()
+                highlightPanel.dismiss()
+                figurePanel.dismiss()
             }
             .onChange(of: session.selectionRevision) { _, _ in refreshPanel() }
             .onChange(of: session.translation.current) { old, new in
@@ -60,6 +68,36 @@ struct ReaderWindowView: View {
             // floating panel re-renders without waiting for a new selection or stream tick.
             .onChange(of: session.isTranslationInspectorVisible) { _, _ in refreshPanel() }
             .onChange(of: session.referencePreview) { _, _ in refreshRefPanel() }
+            .onChange(of: session.highlightPreview) { _, _ in refreshHighlightPanel() }
+            .onChange(of: session.figurePreview) { _, _ in refreshFigurePanel() }
+            .onChange(of: session.isSidebarVisible) { _, _ in syncSidebarVisibilityFromSession() }
+            .onChange(of: session.hasDocument) { _, _ in syncSidebarVisibilityFromSession() }
+            .onChange(of: columnVisibility) { _, newValue in
+                if !session.hasDocument {
+                    if newValue != .detailOnly {
+                        columnVisibility = .detailOnly
+                    }
+                    return
+                }
+                let visible = (newValue != .detailOnly)
+                if session.isSidebarVisible != visible {
+                    session.isSidebarVisible = visible
+                }
+            }
+            .sheet(isPresented: lockedPromptBinding) {
+                if let prompt = session.lockedDocumentPrompt {
+                    LockedPDFPasswordSheet(
+                        fileName: prompt.fileName,
+                        errorMessage: prompt.errorMessage,
+                        onUnlock: { password in
+                            _ = session.unlockLockedDocument(password: password)
+                        },
+                        onCancel: {
+                            session.cancelLockedDocument()
+                        }
+                    )
+                }
+            }
             .alert("无法打开 PDF",
                    isPresented: loadErrorBinding,
                    actions: { Button("OK") { session.clearLoadError() } },
@@ -71,7 +109,7 @@ struct ReaderWindowView: View {
     // toolbar update) while the detail column stayed on the bookshelf. Each column is its own
     // View so it owns the observation of `hasDocument`.
     private var splitView: some View {
-        NavigationSplitView(columnVisibility: sidebarVisibility) {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             ReaderSidebarColumn(session: session)
                 .navigationSplitViewColumnWidth(min: 180, ideal: 240, max: 420)
         } detail: {
@@ -89,22 +127,28 @@ struct ReaderWindowView: View {
         ReaderToolbar(session: session)
     }
 
-    private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
-        // Read here (during body) rather than in `get`, which NavigationSplitView calls lazily
-        // outside this body's observation scope — same staleness as the column contents.
-        let shown = session.hasDocument && session.isSidebarVisible
-        return Binding<NavigationSplitViewVisibility>(
-            get: { shown ? .all : .detailOnly },
-            set: { newValue in
-                session.isSidebarVisible = (newValue != .detailOnly)
-            }
-        )
+    /// Keep `@State columnVisibility` (which `NavigationSplitView` requires to be a live storage
+    /// binding so macOS's native toolbar toggle button can collapse/expand cleanly) in sync with
+    /// `session.isSidebarVisible` and `session.hasDocument`, without fighting `.doubleColumn` vs
+    /// `.all` when both mean "shown".
+    private func syncSidebarVisibilityFromSession() {
+        let shouldShow = session.hasDocument && session.isSidebarVisible
+        let currentlyShown = (columnVisibility != .detailOnly)
+        guard shouldShow != currentlyShown else { return }
+        columnVisibility = shouldShow ? .all : .detailOnly
     }
 
     private var loadErrorBinding: Binding<Bool> {
         Binding(
             get: { session.loadError != nil },
             set: { if !$0 { session.clearLoadError() } }
+        )
+    }
+
+    private var lockedPromptBinding: Binding<Bool> {
+        Binding(
+            get: { session.lockedDocumentPrompt != nil },
+            set: { if !$0 { session.cancelLockedDocument() } }
         )
     }
 
@@ -125,7 +169,7 @@ struct ReaderWindowView: View {
             session.retryTranslation()
         }
         panelController.onJumpToFigure = {
-            session.jumpToCurrentFigure()
+            session.previewCurrentFigure()
         }
     }
 
@@ -138,6 +182,38 @@ struct ReaderWindowView: View {
         }
         refPanel.onClose = {
             session.dismissReferencePreview()
+        }
+    }
+
+    private func wireHighlightPanelActions() {
+        highlightPanel.onCopy = {
+            session.copyHighlightPreviewTranslation()
+        }
+        highlightPanel.onOpenInInspector = {
+            if let item = session.highlightPreview?.item {
+                session.showHighlightTranslationInInspector(item)
+            }
+        }
+        highlightPanel.onClose = {
+            session.dismissHighlightPreview()
+        }
+        highlightPanel.onHoverChanged = { inside in
+            session.setHighlightPreviewPointerInside(inside)
+        }
+    }
+
+    private func wireFigurePanelActions() {
+        figurePanel.onJump = {
+            session.jumpToFigurePreview()
+        }
+        figurePanel.onTogglePin = {
+            session.toggleFigurePreviewPin()
+        }
+        figurePanel.onToggleFullPage = {
+            session.toggleFigurePreviewFullPage()
+        }
+        figurePanel.onClose = {
+            session.dismissFigurePreview()
         }
     }
 
@@ -200,6 +276,91 @@ struct ReaderWindowView: View {
             entry: preview.entry,
             ownerWindow: session.pdfView?.window
         )
+    }
+
+    private func refreshHighlightPanel() {
+        guard let preview = session.highlightPreview else {
+            highlightPanel.dismiss()
+            return
+        }
+        if let viewport = session.pdfViewScreenFrame(), !viewport.intersects(preview.anchor) {
+            highlightPanel.dismiss()
+            return
+        }
+        highlightPanel.present(
+            near: preview.anchor,
+            item: preview.item,
+            ownerWindow: session.pdfView?.window
+        )
+    }
+
+    private func refreshFigurePanel() {
+        guard let preview = session.figurePreview else {
+            figurePanel.dismiss()
+            return
+        }
+        figurePanel.present(preview, ownerWindow: session.pdfView?.window)
+    }
+}
+
+private struct LockedPDFPasswordSheet: View {
+    let fileName: String
+    let errorMessage: String?
+    let onUnlock: (String) -> Void
+    let onCancel: () -> Void
+
+    @State private var password = ""
+    @FocusState private var fieldFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "lock.doc")
+                    .font(.system(size: 24, weight: .light))
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("此 PDF 受密码保护")
+                        .font(.headline)
+                    Text(fileName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            SecureField("输入密码", text: $password)
+                .textFieldStyle(.roundedBorder)
+                .focused($fieldFocused)
+                .onSubmit {
+                    submit()
+                }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel, action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("解锁", action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(password.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 340)
+        .onAppear {
+            fieldFocused = true
+        }
+    }
+
+    private func submit() {
+        guard !password.isEmpty else { return }
+        onUnlock(password)
     }
 }
 

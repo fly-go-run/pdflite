@@ -1,7 +1,9 @@
 import AppKit
 import CryptoKit
 import Foundation
+import ImageIO
 import PDFKit
+import UniformTypeIdentifiers
 import os.log
 
 /// Renders and caches first-page thumbnails for the bookshelf. Cache key is derived from
@@ -10,6 +12,10 @@ import os.log
 actor ThumbnailCache {
     static let shared = ThumbnailCache()
 
+    // Cold covers can each decode an entire image-heavy PDF page. Serialize these temporary
+    // working sets, even across cache instances, while keeping all work off the main actor.
+    private static let renderingQueue = DispatchQueue(label: "com.pdflite.bookshelf-render", qos: .utility)
+
     private let logger = Logger(subsystem: "com.pdflite.app", category: "ThumbnailCache")
     private let directory: URL
     private var memory: [String: NSImage] = [:]
@@ -17,7 +23,9 @@ actor ThumbnailCache {
     /// but keys rotate with file mtime — without a cap, long sessions would pin every generation
     /// of every thumbnail in memory.
     private var memoryOrder: [String] = []
-    private let maxMemoryEntries = 24
+    /// Must exceed `RecentFilesService.defaultMaxItems` (30) so scrolling the full bookshelf
+    /// doesn't thrash the LRU cache against disk.
+    private let maxMemoryEntries = 36
     private var inFlight: [String: Task<NSImage?, Never>] = [:]
     /// Cache keys embed mtime, so a re-downloaded/edited file strands its old PNG on disk
     /// forever. Prune once per launch, keeping the most recently written files.
@@ -39,15 +47,20 @@ actor ThumbnailCache {
 
         let directory = self.directory
         let task = Task<NSImage?, Never>.detached(priority: .utility) {
-            let cacheURL = directory.appendingPathComponent("\(key).png", isDirectory: false)
-            if let onDisk = NSImage(contentsOf: cacheURL) {
-                return onDisk
+            await withCheckedContinuation { continuation in
+                Self.renderingQueue.async {
+                    let result: NSImage? = autoreleasepool {
+                        let cacheURL = directory.appendingPathComponent("\(key).png", isDirectory: false)
+                        if let onDisk = NSImage(contentsOf: cacheURL) { return onDisk }
+                        guard let rendered = Self.renderFirstPage(of: url) else { return nil }
+                        if let png = rendered.pngData() {
+                            try? png.write(to: cacheURL, options: .atomic)
+                        }
+                        return rendered
+                    }
+                    continuation.resume(returning: result)
+                }
             }
-            guard let rendered = Self.renderFirstPage(of: url) else { return nil }
-            if let png = rendered.pngData() {
-                try? png.write(to: cacheURL, options: .atomic)
-            }
-            return rendered
         }
         inFlight[key] = task
         let result = await task.value
@@ -119,6 +132,20 @@ actor ThumbnailCache {
 
 private extension NSImage {
     func pngData() -> Data? {
+        if let cgImage = cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            let data = NSMutableData()
+            if let destination = CGImageDestinationCreateWithData(
+                data,
+                UTType.png.identifier as CFString,
+                1,
+                nil
+            ) {
+                CGImageDestinationAddImage(destination, cgImage, nil)
+                if CGImageDestinationFinalize(destination) {
+                    return data as Data
+                }
+            }
+        }
         guard let tiff = tiffRepresentation,
               let rep = NSBitmapImageRep(data: tiff)
         else { return nil }

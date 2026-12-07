@@ -55,7 +55,10 @@ enum FigureJumpService {
         var finder = HitFinder(reference: reference, sourcePage: sourcePage)
         for index in 0..<document.pageCount {
             if Task.isCancelled { return nil }
-            guard let text = document.page(at: index)?.string, !text.isEmpty else { continue }
+            let text: String? = autoreleasepool {
+                document.page(at: index)?.string
+            }
+            guard let text, !text.isEmpty else { continue }
             finder.consume(pageIndex: index, text: text)
             if finder.isDecided { break }
         }

@@ -50,11 +50,11 @@ struct ShortcutSection: Identifiable {
 enum ShortcutCatalog {
     static let sections: [ShortcutSection] = [
         ShortcutSection(title: "视图", entries: [
-            ShortcutEntry(name: .toggleSidebar, title: "Sidebar"),
-            ShortcutEntry(name: .toggleInspector, title: "翻译 Inspector"),
+            ShortcutEntry(name: .toggleSidebar, title: "侧栏"),
+            ShortcutEntry(name: .toggleInspector, title: "翻译面板"),
             ShortcutEntry(name: .zoomIn, title: "放大"),
             ShortcutEntry(name: .zoomOut, title: "缩小"),
-            ShortcutEntry(name: .fitWidth, title: "Fit Width"),
+            ShortcutEntry(name: .fitWidth, title: "适合宽度"),
             ShortcutEntry(name: .actualSize, title: "实际大小")
         ]),
         ShortcutSection(title: "导航", entries: [

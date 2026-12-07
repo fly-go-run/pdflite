@@ -44,14 +44,15 @@ struct ReaderToolbar: ToolbarContent {
         // Items stay mounted permanently (disabled instead of removed) so the toolbar layout
         // never jumps when a selection appears.
         ToolbarItemGroup(placement: .primaryAction) {
-            Picker("", selection: $session.displayMode) {
-                Image(systemName: "doc.text").accessibilityLabel("单页连续").tag(PDFDisplayMode.singlePageContinuous)
-                Image(systemName: "rectangle.split.2x1").accessibilityLabel("双页连续").tag(PDFDisplayMode.twoUpContinuous)
+            Picker("", selection: $session.layoutSelection) {
+                Image(systemName: "doc.text").accessibilityLabel("单页连续").tag(ReaderLayoutSelection.singlePageContinuous)
+                Image(systemName: "rectangle.split.2x1").accessibilityLabel("双页连续").tag(ReaderLayoutSelection.twoUpContinuous)
+                Image(systemName: "square.grid.3x3").accessibilityLabel("多栏总览").tag(ReaderLayoutSelection.multiColumn)
             }
             .pickerStyle(.segmented)
-            .frame(width: 84)
+            .frame(width: 118)
             .disabled(!session.hasDocument)
-            .help("显示模式")
+            .help("显示模式（缩小页面也可自动进入多栏总览）")
 
             Button {
                 session.highlightSelection()

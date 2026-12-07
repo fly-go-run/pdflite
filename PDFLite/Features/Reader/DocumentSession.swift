@@ -22,23 +22,67 @@ extension ReferencePreviewState: Equatable {
     }
 }
 
+/// Pending password prompt for an encrypted PDF. Holds the session reservation while the
+/// unlock sheet is open so duplicate opens focus this window instead of spawning another tab.
+struct LockedDocumentPrompt: Equatable {
+    let url: URL
+    var errorMessage: String?
+
+    var fileName: String {
+        RemoteDocumentLibrary.displayName(forFileName: url.lastPathComponent)
+    }
+}
+
+/// Snapshot of a hovered highlight's bound translation plus its screen-space anchor rect.
+struct HighlightPreviewState: Equatable {
+    let item: HighlightItem
+    let anchor: NSRect
+}
+
+/// Snapshot of a floating Figure/Table preview card plus its pin and full-page view toggles.
+struct FigurePreviewState: Equatable {
+    let id: UUID
+    var content: FigurePreviewContent
+    let anchor: NSRect
+    var isPinned: Bool = false
+    var showsFullPage: Bool = false
+
+    static func == (lhs: FigurePreviewState, rhs: FigurePreviewState) -> Bool {
+        lhs.id == rhs.id
+            && lhs.anchor == rhs.anchor
+            && lhs.isPinned == rhs.isPinned
+            && lhs.showsFullPage == rhs.showsFullPage
+    }
+}
+
 enum SidebarTab: String, CaseIterable, Identifiable {
     case outline
     case thumbnails
+    case annotations
 
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .outline: return "Outline"
-        case .thumbnails: return "Thumbnails"
+        case .outline: return "目录"
+        case .thumbnails: return "缩略图"
+        case .annotations: return "标注"
         }
     }
     var systemImage: String {
         switch self {
         case .outline: return "list.bullet.indent"
         case .thumbnails: return "rectangle.grid.2x2"
+        case .annotations: return "highlighter"
         }
     }
+}
+
+/// Unified toolbar/menu layout selection: standard PDFKit reading modes plus the zoom-driven
+/// multi-column overview grid. Persisted `displayMode` remains single/two-up only.
+enum ReaderLayoutSelection: Hashable {
+    case singlePageContinuous
+    case twoUpContinuous
+    case multiColumn
 }
 
 @MainActor
@@ -55,6 +99,7 @@ final class DocumentSession {
     var persistenceNotice: SessionNotice? { notices.current }
     @ObservationIgnored private let documentRepository: DocumentRepository
     @ObservationIgnored private let annotationRepository: AnnotationRepository
+    @ObservationIgnored private let translationRepository: TranslationRepository
     @ObservationIgnored private let didOpenDocument: (URL) -> Void
     /// Called when an open is refused because the file is gone, so stale recents entries
     /// (bookshelf cards, 最近打开 menu) don't fail the same way on every click.
@@ -70,6 +115,9 @@ final class DocumentSession {
     private(set) var pageCount: Int = 0
     private(set) var currentPageIndex: Int = 0
     private(set) var loadError: String?
+    /// Non-nil while waiting for the user to enter a password for an encrypted PDF.
+    private(set) var lockedDocumentPrompt: LockedDocumentPrompt?
+    @ObservationIgnored private var pendingLockedDocument: PDFDocument?
     /// Sampled pages had no text layer (likely scanned). Drives a dismissible hint banner.
     private(set) var isLikelyScanned = false
     var scannedHintDismissed = false
@@ -85,12 +133,42 @@ final class DocumentSession {
         }
     }
     private(set) var scaleFactor: CGFloat = 1.0
+    /// Integer percentage mirrored from `scaleFactor` only when the rounded value changes, so
+    /// sub-percent pinch/zoom ticks don't force `PDFFloatingBar` to rebuild at 120 Hz.
+    private(set) var displayedZoomPercent: Int = 100
+    /// Multi-column overview grid state (entered by zooming out past threshold or clicking the
+    /// toolbar toggle). Orthogonal to persisted `displayMode`.
+    private(set) var isOverviewGridActive: Bool = false
+    private(set) var overviewColumnCount: Int = 4
+    private(set) var overviewScale: CGFloat = 0.40
+    /// Dedicated background renderer for overview grid cards (separate CGPDFDocument, 64 MiB cap).
+    @ObservationIgnored let pageGridRenderer = PageGridRenderer()
+    @ObservationIgnored private var preOverviewScale: CGFloat?
+    @ObservationIgnored private var preOverviewAutoScales: Bool = true
+    @ObservationIgnored private var lastOverviewTransitionAt: ContinuousClock.Instant?
+    @ObservationIgnored private var overviewViewportWidth: CGFloat = 1200
+    @ObservationIgnored private var cachedPageAspectRatios: [Int: CGFloat] = [:]
     /// True while the viewport is actively scrolling (drag or momentum). The floating selection
     /// panel hides during scroll and re-presents at the selection's new position on idle.
     private(set) var isViewportScrolling = false
-    var isSidebarVisible: Bool = false
-    var sidebarTab: SidebarTab = .outline
+    var isSidebarVisible: Bool = false {
+        didSet {
+            if isSidebarVisible && sidebarTab == .outline {
+                updateActiveOutlineItem()
+            }
+        }
+    }
+    var sidebarTab: SidebarTab = .outline {
+        didSet {
+            if isSidebarVisible && sidebarTab == .outline {
+                updateActiveOutlineItem()
+            }
+        }
+    }
     var isSearchVisible: Bool = false
+    /// Lets the user temporarily dismiss the contextual search results list in the sidebar while
+    /// keeping the search bar open; resets when a new search starts.
+    var isSearchResultsSidebarHidden: Bool = false
     /// Bumped by every ⌘F. `isSearchVisible` can't say "already open, focus the field again", so
     /// the search bar observes this counter instead.
     private(set) var searchFocusRequest = 0
@@ -122,9 +200,18 @@ final class DocumentSession {
     private(set) var selectionRevision: Int = 0
     private(set) var annotationService: AnnotationService?
     private(set) var annotationsReady = false
+    /// Logical highlights for the current document, ordered top-to-bottom by page.
+    private(set) var highlights: [HighlightItem] = []
+    /// Active hover translation preview anchored to a highlighted span in the PDF view.
+    private(set) var highlightPreview: HighlightPreviewState?
+    @ObservationIgnored private let highlightHoverDebouncer = TrailingDebouncer()
+    @ObservationIgnored private let highlightDismissDebouncer = TrailingDebouncer()
+    @ObservationIgnored private var isPointerInsideHighlightPreview = false
+    @ObservationIgnored private var hoveredHighlightGroupId: String?
 
-    // MARK: - Reference preview (Phase 4 v0)
+    // MARK: - Reference & figure preview (Phase 4)
     private(set) var referencePreview: ReferencePreviewState?
+    private(set) var figurePreview: FigurePreviewState?
     @ObservationIgnored private var referenceIndex: ReferenceIndex?
     @ObservationIgnored private var referenceIndexPrepareTask: Task<Void, Never>?
     @ObservationIgnored private var autoSelectionActionTask: Task<Void, Never>?
@@ -173,8 +260,71 @@ final class DocumentSession {
     @ObservationIgnored private var figureReferenceCache: (revision: Int, value: FigureReference?)?
 
     var hasDocument: Bool { document != nil }
-    var canAcceptOpen: Bool { document == nil && fileURL == nil && openingURL == nil }
-    var requestedURL: URL? { openingURL ?? fileURL }
+    var canUseOverviewGrid: Bool {
+        hasDocument && pageCount >= OverviewGridLayout.minPagesForManualOverview
+    }
+    var layoutSelection: ReaderLayoutSelection {
+        get {
+            if isOverviewGridActive { return .multiColumn }
+            return displayMode == .twoUpContinuous ? .twoUpContinuous : .singlePageContinuous
+        }
+        set {
+            switch newValue {
+            case .multiColumn:
+                enterOverviewManually()
+            case .singlePageContinuous:
+                if isOverviewGridActive {
+                    exitOverview(selectingPage: nil, restorePreOverviewScale: true)
+                }
+                displayMode = .singlePageContinuous
+            case .twoUpContinuous:
+                if isOverviewGridActive {
+                    exitOverview(selectingPage: nil, restorePreOverviewScale: true)
+                }
+                displayMode = .twoUpContinuous
+            }
+        }
+    }
+    /// Pages containing at least one highlight (for overview card badges).
+    var highlightedPageIndexSet: Set<Int> {
+        var result: Set<Int> = []
+        for item in highlights {
+            for p in item.pageIndex...max(item.pageIndex, item.endPageIndex) {
+                result.insert(p)
+            }
+        }
+        return result
+    }
+    /// Pages containing at least one highlight with a bound translation (used by `ReaderPDFView`
+    /// to short-circuit 120 Hz `mouseMoved` annotation scans in O(1)).
+    var hoverableHighlightPageIndexSet: Set<Int> {
+        var result: Set<Int> = []
+        for item in highlights where item.hasTranslation {
+            for p in item.pageIndex...max(item.pageIndex, item.endPageIndex) {
+                result.insert(p)
+            }
+        }
+        return result
+    }
+    /// Per-page search hit counts for overview card badges. Only aggregated when overview is active.
+    var searchMatchCountsByPage: [Int: Int] {
+        guard isOverviewGridActive, !search.results.isEmpty, let document else { return [:] }
+        var counts: [Int: Int] = [:]
+        for selection in search.results {
+            if let page = selection.pages.first {
+                let idx = document.index(for: page)
+                if idx != NSNotFound {
+                    counts[idx, default: 0] += 1
+                }
+            }
+        }
+        return counts
+    }
+    var canAcceptOpen: Bool { document == nil && fileURL == nil && openingURL == nil && lockedDocumentPrompt == nil }
+    var requestedURL: URL? { lockedDocumentPrompt?.url ?? openingURL ?? fileURL }
+    var showsSearchResultsSidebar: Bool {
+        isSearchVisible && !isSearchResultsSidebarHidden && !search.query.isEmpty
+    }
     var canHighlight: Bool {
         hasSelection && !isSelectionTooLong && annotationsReady && documentId != nil && documentRepository.isPersistent
     }
@@ -197,18 +347,23 @@ final class DocumentSession {
 
     init(documentRepository: DocumentRepository = .shared,
          annotationRepository: AnnotationRepository = .shared,
+         translationRepository: TranslationRepository = .shared,
          didOpenDocument: @escaping (URL) -> Void = { RecentFilesService.shared.add($0) },
          didFindMissingFile: @escaping (URL) -> Void = { RecentFilesService.shared.remove(url: $0) },
          fileHasher: @escaping @Sendable (URL) throws -> String = { try FileHash.sha256(of: $0) },
          documentParser: @escaping @Sendable (URL) -> ParsedDocument? = { ParsedDocument.parse(url: $0) }) {
         self.documentRepository = documentRepository
         self.annotationRepository = annotationRepository
+        self.translationRepository = translationRepository
         self.didOpenDocument = didOpenDocument
         self.didFindMissingFile = didFindMissingFile
         self.fileHasher = fileHasher
         self.documentParser = documentParser
         search.onNavigate = { [weak self] selection in self?.navigateSearchResult(selection) }
-        search.onClear = { [weak self] in self?.hasSearchOrigin = false }
+        search.onClear = { [weak self] in
+            self?.hasSearchOrigin = false
+            self?.isSearchResultsSidebarHidden = false
+        }
     }
 
     // MARK: - Open
@@ -219,6 +374,8 @@ final class DocumentSession {
 
     func openDocument(url: URL) {
         loadError = nil
+        pendingLockedDocument = nil
+        lockedDocumentPrompt = nil
 
         guard FileManager.default.fileExists(atPath: url.path) else {
             loadError = "文件不存在：\(url.path)"
@@ -252,44 +409,89 @@ final class DocumentSession {
                 return
             }
             if parsed.document.isLocked {
-                self.loadError = "PDFLite 第一版暂不支持加密 PDF"
+                // Hold the locked PDFDocument and prompt the user for a password instead of
+                // refusing the file outright (mirrors PageFlow's PDFManager unlock flow).
+                self.pendingLockedDocument = parsed.document
+                self.lockedDocumentPrompt = LockedDocumentPrompt(url: standardizedURL, errorMessage: nil)
                 return
             }
-            // A truncated / incomplete download can parse as a PDF with no pages at all. Treat it
-            // as a failed open: no blank "1 / 0" reader, no database row, no recents entry.
-            if parsed.document.pageCount == 0 {
-                self.loadError = "无法打开 PDF：\(standardizedURL.lastPathComponent) 不含任何页面，文件可能已损坏或下载不完整"
-                return
-            }
-
-            // Fast path: restore reading state by URL so the document opens at the right page
-            // immediately. The full-file hash (true identity) runs afterwards, off the render path.
-            let provisional = try? await documentRepository.find(byURL: standardizedURL)
-            guard !Task.isCancelled, self.openGeneration == generation else { return }
-
-            self.presentDocument(parsed, url: standardizedURL, provisional: provisional)
-            let presentationRevision = self.userNavigationRevision
-
-            // Task.detached is not a child task, so cancelling the open (window closed, another
-            // file requested) must be forwarded by hand or a big file keeps being read to the end.
-            let hasher = self.fileHasher
-            let hashTask = Task.detached(priority: .utility) {
-                Result { try hasher(standardizedURL) }
-            }
-            let hashResult: Result<String, Error> = await withTaskCancellationHandler {
-                await hashTask.value
-            } onCancel: {
-                hashTask.cancel()
-            }
-            guard !Task.isCancelled, self.openGeneration == generation else { return }
-
-            await self.finishPersistence(url: standardizedURL,
-                                         document: parsed.document,
-                                         hashResult: hashResult,
-                                         provisional: provisional,
-                                         generation: generation,
-                                         presentationRevision: presentationRevision)
+            await self.completeOpen(parsed: parsed, url: standardizedURL, generation: generation)
         }
+    }
+
+    /// Attempt to unlock the pending encrypted PDF with `password`
+    /// (https://developer.apple.com/documentation/pdfkit/pdfdocument/unlock(withpassword:)).
+    /// Returns true when unlocked and loading resumes; false keeps the prompt open with an error.
+    @discardableResult
+    func unlockLockedDocument(password: String) -> Bool {
+        guard let doc = pendingLockedDocument,
+              let prompt = lockedDocumentPrompt else { return false }
+
+        guard doc.unlock(withPassword: password), !doc.isLocked else {
+            lockedDocumentPrompt = LockedDocumentPrompt(url: prompt.url, errorMessage: "密码不正确，请重试")
+            return false
+        }
+
+        let url = prompt.url
+        pendingLockedDocument = nil
+        lockedDocumentPrompt = nil
+        openTask?.cancel()
+        openingURL = url
+        openGeneration += 1
+        let generation = openGeneration
+
+        openTask = Task { [weak self] in
+            // Re-parse outline and text-layer probe now that the PDF is unlocked.
+            let parsed = ParsedDocument.parse(document: doc)
+            guard let self, !Task.isCancelled, self.openGeneration == generation else { return }
+            defer {
+                if self.openGeneration == generation { self.openingURL = nil }
+            }
+            await self.completeOpen(parsed: parsed, url: url, generation: generation)
+        }
+        return true
+    }
+
+    func cancelLockedDocument() {
+        pendingLockedDocument = nil
+        lockedDocumentPrompt = nil
+    }
+
+    private func completeOpen(parsed: ParsedDocument, url standardizedURL: URL, generation: Int) async {
+        // A truncated / incomplete download can parse as a PDF with no pages at all. Treat it
+        // as a failed open: no blank "1 / 0" reader, no database row, no recents entry.
+        if parsed.document.pageCount == 0 {
+            self.loadError = "无法打开 PDF：\(standardizedURL.lastPathComponent) 不含任何页面，文件可能已损坏或下载不完整"
+            return
+        }
+
+        // Fast path: restore reading state by URL so the document opens at the right page
+        // immediately. The full-file hash (true identity) runs afterwards, off the render path.
+        let provisional = try? await documentRepository.find(byURL: standardizedURL)
+        guard !Task.isCancelled, self.openGeneration == generation else { return }
+
+        self.presentDocument(parsed, url: standardizedURL, provisional: provisional)
+        let presentationRevision = self.userNavigationRevision
+
+        // Task.detached is not a child task, so cancelling the open (window closed, another
+        // file requested) must be forwarded by hand or a big file keeps being read to the end.
+        let hasher = self.fileHasher
+        let hashTask = Task.detached(priority: .utility) {
+            Result { try hasher(standardizedURL) }
+        }
+        let hashResult: Result<String, Error> = await withTaskCancellationHandler {
+            await hashTask.value
+        } onCancel: {
+            hashTask.cancel()
+        }
+        guard !Task.isCancelled, self.openGeneration == generation else { return }
+
+        await self.finishPersistence(url: standardizedURL,
+                                     document: parsed.document,
+                                     hashResult: hashResult,
+                                     provisional: provisional,
+                                     generation: generation,
+                                     presentationRevision: presentationRevision)
     }
 
     /// First phase of open: put the document on screen with the best reading state we know so
@@ -316,10 +518,15 @@ final class DocumentSession {
             .sorted { ($0.element.pageIndex, $0.offset) < ($1.element.pageIndex, $1.offset) }
             .map(\.element)
         annotationsReady = false
+        highlights = []
+        dismissHighlightPreview()
         annotationService = AnnotationService(document: doc)
         let newReferenceIndex = ReferenceIndex(document: doc)
         referenceIndex = newReferenceIndex
         referencePreview = nil
+        figurePreview = nil
+        figureJumpTask?.cancel()
+        figureJumpTask = nil
         referenceIndexPrepareTask?.cancel()
         // Build the bibliography index off the click path. A short breather lets the first page
         // render land; prepare() runs the extraction off the main actor entirely.
@@ -337,7 +544,14 @@ final class DocumentSession {
         if let savedMode = provisional?.displayMode {
             displayMode = PDFDisplayMode.from(dbValue: savedMode)
         }
-        scaleFactor = CGFloat(provisional?.lastZoom ?? 1.0)
+        let initialScale = CGFloat(provisional?.lastZoom ?? 1.0)
+        scaleFactor = initialScale
+        displayedZoomPercent = Int((initialScale * 100).rounded())
+        isOverviewGridActive = false
+        preOverviewScale = nil
+        preOverviewAutoScales = true
+        cachedPageAspectRatios = [:]
+        pageGridRenderer.attach(url: url, document: doc)
         pendingLocation = provisional.map(ReadingLocation.init(record:)) ?? ReadingLocation(pageIndex: 0)
         needsBridgeRestore = true
         updateActiveOutlineItem()
@@ -418,6 +632,9 @@ final class DocumentSession {
                 let annotations = try await annotationRepository.list(forDocumentId: id)
                 guard openGeneration == generation, document === doc else { return }
                 annotationService?.restore(records: annotations)
+                let resolvedHighlights = await resolveHighlightItems(from: annotations)
+                guard openGeneration == generation, document === doc else { return }
+                highlights = resolvedHighlights
                 annotationsReady = true
                 notices.resolve(.preparingAnnotations)
             } catch {
@@ -436,9 +653,16 @@ final class DocumentSession {
         isScrollActive = false
         lastWarmupDirection = .both
         pageWarmup.reset()
+        isOverviewGridActive = false
+        preOverviewScale = nil
+        preOverviewAutoScales = true
+        cachedPageAspectRatios = [:]
+        pageGridRenderer.attach(url: nil, document: nil)
         flushSave()
         fileURL = nil
         openingURL = nil
+        pendingLockedDocument = nil
+        lockedDocumentPrompt = nil
         pendingLocation = nil
         needsBridgeRestore = false
         notices.reset()
@@ -455,10 +679,16 @@ final class DocumentSession {
         activeOutlineAncestorIDs = []
         annotationService = nil
         annotationsReady = false
+        highlights = []
+        dismissHighlightPreview()
+        isSearchResultsSidebarHidden = false
         referenceIndexPrepareTask?.cancel()
         referenceIndexPrepareTask = nil
         referenceIndex = nil
         referencePreview = nil
+        figurePreview = nil
+        figureJumpTask?.cancel()
+        figureJumpTask = nil
         autoSelectionActionTask?.cancel()
         autoSelectionActionTask = nil
         dropSelection()
@@ -502,6 +732,7 @@ final class DocumentSession {
         location.restore(in: view)
         displayMode = view.displayMode
         scaleFactor = view.scaleFactor
+        displayedZoomPercent = Int((view.scaleFactor * 100).rounded())
         isRestoringLocation = false
     }
 
@@ -533,20 +764,30 @@ final class DocumentSession {
     func goToPage(_ index: Int) {
         guard let document, let pdfView,
               index >= 0, index < document.pageCount,
-              let page = document.page(at: index),
-              index != currentPageIndex else { return }
+              let page = document.page(at: index) else { return }
+        if isOverviewGridActive {
+            exitOverview(selectingPage: index, restorePreOverviewScale: true)
+            return
+        }
+        guard index != currentPageIndex else { return }
         recordCurrentForHistory()
         pdfView.go(to: page)
     }
 
     func goToDestination(_ destination: PDFDestination) {
         guard let pdfView else { return }
+        if isOverviewGridActive {
+            closeOverviewStateOnly()
+        }
         recordCurrentForHistory()
         pdfView.go(to: destination)
     }
 
     func goToSelection(_ selection: PDFSelection) {
         guard let pdfView else { return }
+        if isOverviewGridActive {
+            closeOverviewStateOnly()
+        }
         recordCurrentForHistory()
         pdfView.go(to: selection)
     }
@@ -618,9 +859,13 @@ final class DocumentSession {
         scheduleSave()
     }
 
-    // MARK: - Zoom
+    // MARK: - Zoom & Multi-Column Overview
 
     func zoomIn() {
+        if isOverviewGridActive {
+            stepOverviewColumns(by: -1)
+            return
+        }
         guard let pdfView else { return }
         noteUserNavigation()
         pdfView.autoScales = false
@@ -628,13 +873,38 @@ final class DocumentSession {
     }
 
     func zoomOut() {
+        if isOverviewGridActive {
+            stepOverviewColumns(by: 1)
+            return
+        }
         guard let pdfView else { return }
         noteUserNavigation()
+        let beforeScale = pdfView.scaleFactor
+        let beforeAuto = pdfView.autoScales
         pdfView.autoScales = false
         pdfView.zoomOut(nil)
+        if pageCount >= OverviewGridLayout.minPagesForAutoOverview,
+           pdfView.bounds.width > 200 {
+            let threshold = OverviewGridLayout.enterThresholdScale(
+                viewportWidth: pdfView.bounds.width,
+                pageWidth: referencePageWidth()
+            )
+            if pdfView.scaleFactor <= threshold {
+                enterOverviewFromZoom(OverviewZoomTrigger(
+                    viewportWidth: pdfView.bounds.width,
+                    targetScale: pdfView.scaleFactor,
+                    preGestureScale: beforeScale,
+                    preGestureAutoScales: beforeAuto
+                ))
+            }
+        }
     }
 
     func actualSize() {
+        if isOverviewGridActive {
+            exitOverview(selectingPage: nil, restorePreOverviewScale: false, targetScale: 1.0)
+            return
+        }
         guard let pdfView else { return }
         noteUserNavigation()
         pdfView.autoScales = false
@@ -643,10 +913,241 @@ final class DocumentSession {
     }
 
     func fitWidth() {
+        if isOverviewGridActive {
+            exitOverview(selectingPage: nil, restorePreOverviewScale: false, fitWidthOnExit: true)
+            return
+        }
         guard let pdfView else { return }
         noteUserNavigation()
         pdfView.autoScales = true
         scheduleSave()
+    }
+
+    func enterOverviewManually() {
+        guard canUseOverviewGrid, !isOverviewGridActive else { return }
+        let viewportWidth = max(320, pdfView?.bounds.width ?? overviewViewportWidth)
+        let pageWidth = referencePageWidth()
+        preOverviewScale = pdfView?.scaleFactor ?? scaleFactor
+        preOverviewAutoScales = pdfView?.autoScales ?? true
+        overviewViewportWidth = viewportWidth
+        let initialScale = OverviewGridLayout.defaultManualScale(
+            viewportWidth: viewportWidth,
+            pageWidth: pageWidth
+        )
+        overviewScale = initialScale
+        overviewColumnCount = OverviewGridLayout.columnCount(
+            forScale: initialScale,
+            viewportWidth: viewportWidth,
+            pageWidth: pageWidth
+        )
+        dismissOverlaysForOverview()
+        isOverviewGridActive = true
+        lastOverviewTransitionAt = .now
+    }
+
+    func enterOverviewFromZoom(_ trigger: OverviewZoomTrigger) {
+        guard pageCount >= OverviewGridLayout.minPagesForAutoOverview, !isOverviewGridActive else { return }
+        if let last = lastOverviewTransitionAt, ContinuousClock.now - last < .milliseconds(220) {
+            return
+        }
+        let viewportWidth = max(320, trigger.viewportWidth)
+        let pageWidth = referencePageWidth()
+        let enterThreshold = OverviewGridLayout.enterThresholdScale(
+            viewportWidth: viewportWidth,
+            pageWidth: pageWidth
+        )
+        preOverviewScale = trigger.preGestureScale
+        preOverviewAutoScales = trigger.preGestureAutoScales
+        overviewViewportWidth = viewportWidth
+        overviewScale = min(trigger.targetScale, enterThreshold * 0.96)
+        overviewColumnCount = OverviewGridLayout.columnCount(
+            forScale: overviewScale,
+            viewportWidth: viewportWidth,
+            pageWidth: pageWidth
+        )
+        dismissOverlaysForOverview()
+        isOverviewGridActive = true
+        lastOverviewTransitionAt = .now
+    }
+
+    func updateOverviewViewportWidth(_ width: CGFloat) {
+        guard width > 200 else { return }
+        overviewViewportWidth = width
+        guard isOverviewGridActive else { return }
+        overviewColumnCount = OverviewGridLayout.columnCount(
+            forScale: overviewScale,
+            viewportWidth: width,
+            pageWidth: referencePageWidth()
+        )
+    }
+
+    func adjustOverviewZoom(magnification: CGFloat, hoveredPageIndex: Int?, viewportWidth: CGFloat) {
+        guard isOverviewGridActive, magnification != 0 else { return }
+        // Boost trackpad pinch gain inside overview so one natural gesture sweeps across 3–6 columns.
+        let factor = exp(magnification * 1.9)
+        applyOverviewZoom(factor: factor, zoomingIn: magnification > 0, hoveredPageIndex: hoveredPageIndex, viewportWidth: viewportWidth)
+    }
+
+    func adjustOverviewZoom(commandScrollDelta: CGFloat, hoveredPageIndex: Int?, viewportWidth: CGFloat) {
+        guard isOverviewGridActive, commandScrollDelta != 0 else { return }
+        let sensitivity = (pdfView?.commandScrollZoomSensitivity ?? 0.0025) * 1.45
+        let factor = exp(commandScrollDelta * sensitivity)
+        applyOverviewZoom(factor: factor, zoomingIn: commandScrollDelta > 0, hoveredPageIndex: hoveredPageIndex, viewportWidth: viewportWidth)
+    }
+
+    func stepOverviewColumns(by delta: Int) {
+        guard isOverviewGridActive else { return }
+        let targetCols = overviewColumnCount + delta
+        if targetCols < OverviewGridLayout.minColumns {
+            exitOverview(selectingPage: currentPageIndex, restorePreOverviewScale: true)
+            return
+        }
+        let clamped = min(OverviewGridLayout.maxColumns, targetCols)
+        let pageWidth = referencePageWidth()
+        overviewColumnCount = clamped
+        overviewScale = OverviewGridLayout.scale(
+            forColumns: clamped,
+            viewportWidth: overviewViewportWidth,
+            pageWidth: pageWidth
+        )
+    }
+
+    func exitOverview(
+        selectingPage targetPageIndex: Int?,
+        restorePreOverviewScale: Bool,
+        targetScale: CGFloat? = nil,
+        fitWidthOnExit: Bool = false
+    ) {
+        guard isOverviewGridActive else { return }
+        closeOverviewStateOnly()
+        lastOverviewTransitionAt = .now
+
+        guard let pdfView, let document else { return }
+        let pageWidth = referencePageWidth()
+        let viewportWidth = max(320, pdfView.bounds.width)
+        let safeExitFloor = OverviewGridLayout.exitThresholdScale(
+            viewportWidth: viewportWidth,
+            pageWidth: pageWidth
+        )
+
+        if fitWidthOnExit {
+            noteUserNavigation()
+            pdfView.autoScales = true
+        } else if let targetScale {
+            noteUserNavigation()
+            pdfView.autoScales = false
+            pdfView.scaleFactor = max(targetScale, safeExitFloor)
+        } else if restorePreOverviewScale {
+            if preOverviewAutoScales {
+                pdfView.autoScales = true
+            } else if let saved = preOverviewScale, saved.isFinite, saved > 0 {
+                pdfView.autoScales = false
+                // If the user started zooming out from an already-small scale, lift above the
+                // exit floor so clicking a page never drops back into a tiny unreadable view.
+                pdfView.scaleFactor = max(saved, safeExitFloor)
+            } else {
+                pdfView.autoScales = true
+            }
+        }
+
+        if let targetPageIndex,
+           targetPageIndex >= 0,
+           targetPageIndex < document.pageCount,
+           let page = document.page(at: targetPageIndex) {
+            if targetPageIndex != currentPageIndex {
+                recordCurrentForHistory()
+            } else {
+                noteUserNavigation()
+            }
+            pdfView.go(to: page)
+            currentPageIndex = targetPageIndex
+            updateActiveOutlineItem()
+        }
+
+        scaleFactor = pdfView.scaleFactor
+        displayedZoomPercent = Int((pdfView.scaleFactor * 100).rounded())
+        scheduleSave()
+        DispatchQueue.main.async { [weak self] in
+            self?.focusReader()
+        }
+    }
+
+    func pageAspectRatio(at index: Int) -> CGFloat {
+        if let cached = cachedPageAspectRatios[index] {
+            return cached
+        }
+        guard let page = document?.page(at: index) else {
+            return OverviewGridLayout.defaultCardAspectRatio
+        }
+        let box = page.bounds(for: .cropBox)
+        let rotation = ((page.rotation % 360) + 360) % 360
+        let isQuarter = rotation == 90 || rotation == 270
+        let w = isQuarter ? box.height : box.width
+        let h = isQuarter ? box.width : box.height
+        let ratio = (w > 1 && h > 1) ? min(max(w / h, 0.4), 2.4) : OverviewGridLayout.defaultCardAspectRatio
+        cachedPageAspectRatios[index] = ratio
+        return ratio
+    }
+
+    private func applyOverviewZoom(
+        factor: CGFloat,
+        zoomingIn: Bool,
+        hoveredPageIndex: Int?,
+        viewportWidth: CGFloat
+    ) {
+        let width = max(320, viewportWidth)
+        overviewViewportWidth = width
+        let pageWidth = referencePageWidth()
+        let minScale = OverviewGridLayout.minOverviewScale(viewportWidth: width, pageWidth: pageWidth)
+        let exitThreshold = OverviewGridLayout.exitThresholdScale(viewportWidth: width, pageWidth: pageWidth)
+
+        let nextScale = max(minScale, overviewScale * factor)
+        if zoomingIn, nextScale >= exitThreshold {
+            // Short cooldown after entering prevents trailing gesture inertia from immediately
+            // bouncing back out.
+            if let last = lastOverviewTransitionAt, ContinuousClock.now - last < .milliseconds(180) {
+                overviewScale = exitThreshold * 0.99
+                overviewColumnCount = OverviewGridLayout.minColumns
+                return
+            }
+            exitOverview(
+                selectingPage: hoveredPageIndex ?? currentPageIndex,
+                restorePreOverviewScale: false,
+                targetScale: nextScale
+            )
+            return
+        }
+
+        overviewScale = nextScale
+        overviewColumnCount = OverviewGridLayout.columnCount(
+            forScale: nextScale,
+            viewportWidth: width,
+            pageWidth: pageWidth
+        )
+    }
+
+    private func dismissOverlaysForOverview() {
+        referencePreview = nil
+        dismissHighlightPreview()
+        dismissFigurePreviewIfUnpinned()
+        pdfView?.clearTextSelection()
+        dropSelection()
+        pageWarmup.cancelPending()
+    }
+
+    private func closeOverviewStateOnly() {
+        isOverviewGridActive = false
+        pageGridRenderer.clearCache()
+    }
+
+    private func referencePageWidth() -> CGFloat {
+        guard let page = document?.page(at: currentPageIndex) ?? document?.page(at: 0) else {
+            return 612
+        }
+        let box = page.bounds(for: .cropBox)
+        let rotation = ((page.rotation % 360) + 360) % 360
+        let w = (rotation == 90 || rotation == 270) ? box.height : box.width
+        return w > 1 ? w : 612
     }
 
     // MARK: - Print
@@ -662,9 +1163,11 @@ final class DocumentSession {
         let target = open ?? !isSearchVisible
         isSearchVisible = target
         if target {
+            isSearchResultsSidebarHidden = false
             // Also when the bar is already open: ⌘F must pull focus back into the field.
             searchFocusRequest += 1
         } else {
+            isSearchResultsSidebarHidden = false
             search.clear()
             focusReader()
         }
@@ -683,6 +1186,9 @@ final class DocumentSession {
 
     private func navigateSearchResult(_ result: PDFSelection) {
         guard let pdfView else { return }
+        if isOverviewGridActive {
+            closeOverviewStateOnly()
+        }
         noteUserNavigation()
         if !hasSearchOrigin {
             navigation.recordJump(from: currentNavigationEntry())
@@ -718,24 +1224,47 @@ final class DocumentSession {
         let records = service.createHighlight(snapshot: snapshot, documentId: documentId)
         guard let groupId = records.first?.groupId, !records.isEmpty else { return }
 
+        // Optimistically add the logical highlight to the sidebar list so it updates immediately;
+        // rolled back if persistence fails.
+        if let createdItem = HighlightItem.buildList(from: records).first {
+            highlights = HighlightItem.sortInReadingOrder(highlights + [createdItem])
+        }
+
         let generation = openGeneration
         let repository = annotationRepository
+        let translationRepo = translationRepository
+        let cleaned = TextCleaner.clean(snapshot.rawText)
+        let shouldAutoTranslate = readerSettings.autoTranslateOnHighlight
         Task { [weak self, service] in
             do {
                 try await repository.insertAll(records)
+                // If auto-translate-on-highlight is off, still bind any existing cached
+                // translation for the same cleaned text (the common "translate first, then
+                // highlight" workflow) so hovering the highlight works out of the box.
+                if !shouldAutoTranslate, !cleaned.isEmpty,
+                   let cached = try? await translationRepo.findLatest(bySourceTexts: [cleaned])[cleaned] {
+                    if let translationId = cached.id {
+                        try? await repository.updateTranslationId(groupId: groupId, translationId: translationId)
+                    }
+                    guard let self, self.openGeneration == generation else { return }
+                    self.applyBoundTranslation(cached, toGroupId: groupId)
+                }
             } catch {
                 // Roll back the runtime annotations so DB and UI stay consistent (§5.4).
                 service.removeRuntimeAnnotations(groupId: groupId)
                 guard let self, self.openGeneration == generation else { return }
+                self.highlights.removeAll { $0.groupId == groupId }
                 self.logger.error("Failed to persist annotation: \(error.localizedDescription, privacy: .public)")
                 self.notices.post(.transient("无法保存高亮：\(error.localizedDescription)"))
             }
         }
 
-        if readerSettings.autoTranslateOnHighlight {
+        if shouldAutoTranslate {
             isTranslationInspectorVisible = true
             translation.translate(snapshot: snapshot, documentId: documentId) { [weak self] saved in
-                guard let self, let translationId = saved.id else { return }
+                guard let self, self.openGeneration == generation else { return }
+                self.applyBoundTranslation(saved, toGroupId: groupId)
+                guard let translationId = saved.id else { return }
                 Task {
                     do {
                         try await self.annotationRepository.updateTranslationId(
@@ -756,6 +1285,192 @@ final class DocumentSession {
         selection = nil
     }
 
+    /// Resolve translations for restored annotations: explicit `translation_id` first, falling
+    /// back to the latest translation matching each highlight's cleaned `source_text`.
+    private func resolveHighlightItems(from records: [AnnotationRecord]) async -> [HighlightItem] {
+        guard !records.isEmpty else { return [] }
+        let explicitIds = records.compactMap(\.translationId)
+        let byId = (try? await translationRepository.findByIds(explicitIds)) ?? [:]
+
+        // Group records once to collect cleaned source texts that still need a fallback lookup.
+        let preliminary = HighlightItem.buildList(from: records, translationsById: byId)
+        let missingTexts = preliminary.filter { !$0.hasTranslation }.map(\.cleanedText)
+        let byText = (try? await translationRepository.findLatest(bySourceTexts: missingTexts)) ?? [:]
+        return HighlightItem.buildList(
+            from: records,
+            translationsById: byId,
+            translationsBySourceText: byText
+        )
+    }
+
+    private func applyBoundTranslation(_ record: TranslationRecord, toGroupId groupId: String) {
+        guard let index = highlights.firstIndex(where: { $0.groupId == groupId }) else { return }
+        highlights[index].translationId = record.id ?? highlights[index].translationId
+        highlights[index].translationText = record.targetText
+        if highlightPreview?.item.groupId == groupId {
+            highlightPreview = HighlightPreviewState(item: highlights[index], anchor: highlightPreview!.anchor)
+        }
+    }
+
+    /// Jump to a highlight in the sidebar, landing on its first line rect when available and
+    /// recording Smart Jump history so ⌘[ returns to where the user was reading.
+    func jumpToHighlight(_ item: HighlightItem) {
+        guard let document,
+              item.pageIndex >= 0,
+              item.pageIndex < document.pageCount,
+              let page = document.page(at: item.pageIndex) else { return }
+
+        dismissHighlightPreview()
+        if let rect = item.anchorRect {
+            let bounds = page.bounds(for: .cropBox)
+            let x = max(bounds.minX, rect.minX - 24)
+            let y = min(bounds.maxY, rect.maxY + 60)
+            let destination = PDFDestination(page: page, at: CGPoint(x: x, y: y))
+            goToDestination(destination)
+        } else {
+            goToPage(item.pageIndex)
+        }
+    }
+
+    /// Show a highlight's bound translation in the right-side Inspector.
+    func showHighlightTranslationInInspector(_ item: HighlightItem) {
+        guard let text = item.translationText, !text.isEmpty else { return }
+        dismissHighlightPreview()
+        translation.displaySaved(
+            sourceText: item.selectedText,
+            cleanedText: item.cleanedText,
+            targetText: text,
+            pageIndex: item.pageIndex
+        )
+        isTranslationInspectorVisible = true
+    }
+
+    /// Translate an existing highlight (from right-click menu or sidebar) and bind the result.
+    func translateHighlight(groupId: String) {
+        guard let item = highlights.first(where: { $0.groupId == groupId }),
+              let document,
+              item.pageIndex >= 0, item.pageIndex < document.pageCount,
+              let page = document.page(at: item.pageIndex) else { return }
+
+        let anchorRect = item.anchorRect ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        let pageSelection = PageSelection(
+            pageIndex: item.pageIndex,
+            page: page,
+            lineRects: [anchorRect],
+            text: item.selectedText
+        )
+        let snapshot = SelectionSnapshot(pages: [pageSelection], rawText: item.selectedText)
+        let generation = openGeneration
+
+        dismissHighlightPreview()
+        isTranslationInspectorVisible = true
+        translation.translate(snapshot: snapshot, documentId: documentId) { [weak self] saved in
+            guard let self, self.openGeneration == generation else { return }
+            self.applyBoundTranslation(saved, toGroupId: groupId)
+            guard let translationId = saved.id else { return }
+            Task {
+                try? await self.annotationRepository.updateTranslationId(
+                    groupId: groupId,
+                    translationId: translationId
+                )
+            }
+        }
+    }
+
+    /// Format all highlights of the current document as Markdown and copy to the clipboard.
+    @discardableResult
+    func copyHighlightsMarkdown(includeTranslations: Bool) -> Bool {
+        let markdown = HighlightMarkdownExporter.export(
+            title: title,
+            items: highlights,
+            includeTranslations: includeTranslations
+        )
+        guard !markdown.isEmpty else { return false }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(markdown, forType: .string)
+        return true
+    }
+
+    // MARK: - Highlight hover translation preview
+
+    func handleHighlightHover(_ context: HighlightHoverContext?) {
+        guard let context else {
+            hoveredHighlightGroupId = nil
+            highlightHoverDebouncer.cancel()
+            scheduleHighlightPreviewDismiss()
+            return
+        }
+
+        hoveredHighlightGroupId = context.groupId
+        highlightDismissDebouncer.cancel()
+
+        // Suppress hover cards while the user is selecting text, scrolling, or reading a citation.
+        guard !hasSelection, !isViewportScrolling, referencePreview == nil else {
+            dismissHighlightPreview()
+            return
+        }
+        guard let item = highlights.first(where: { $0.groupId == context.groupId }),
+              item.hasTranslation else {
+            highlightHoverDebouncer.cancel()
+            scheduleHighlightPreviewDismiss()
+            return
+        }
+
+        if highlightPreview?.item.groupId == context.groupId {
+            return
+        }
+
+        let targetGroupId = context.groupId
+        let anchor = context.screenRect
+        highlightHoverDebouncer.call(after: .milliseconds(260)) { [weak self] in
+            guard let self,
+                  self.hoveredHighlightGroupId == targetGroupId,
+                  !self.hasSelection,
+                  !self.isViewportScrolling,
+                  self.referencePreview == nil,
+                  let latest = self.highlights.first(where: { $0.groupId == targetGroupId }),
+                  latest.hasTranslation else { return }
+            self.highlightPreview = HighlightPreviewState(item: latest, anchor: anchor)
+        }
+    }
+
+    func setHighlightPreviewPointerInside(_ inside: Bool) {
+        isPointerInsideHighlightPreview = inside
+        if inside {
+            highlightDismissDebouncer.cancel()
+        } else if hoveredHighlightGroupId == nil {
+            scheduleHighlightPreviewDismiss(delay: .milliseconds(120))
+        }
+    }
+
+    func dismissHighlightPreview() {
+        hoveredHighlightGroupId = nil
+        isPointerInsideHighlightPreview = false
+        highlightHoverDebouncer.cancel()
+        highlightDismissDebouncer.cancel()
+        if highlightPreview != nil {
+            highlightPreview = nil
+        }
+    }
+
+    func copyHighlightPreviewTranslation() {
+        guard let text = highlightPreview?.item.translationText, !text.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+    }
+
+    private func scheduleHighlightPreviewDismiss(delay: Duration = .milliseconds(180)) {
+        guard highlightPreview != nil else { return }
+        highlightDismissDebouncer.call(after: delay) { [weak self] in
+            guard let self, !self.isPointerInsideHighlightPreview, self.hoveredHighlightGroupId == nil else {
+                return
+            }
+            self.highlightPreview = nil
+        }
+    }
+
     // MARK: - Reference preview
 
     /// Try to show a reference preview for `[number]`. Returns true when an entry was found and
@@ -767,6 +1482,8 @@ final class DocumentSession {
               let document, let target = destination?.page,
               document.index(for: target) == entry.pageIndex else { return false }
         referencePreview = ReferencePreviewState(entry: entry, anchor: anchor, destination: destination)
+        dismissHighlightPreview()
+        dismissFigurePreviewIfUnpinned()
         // PDFKit normally clears the selection on link-click via super.mouseDown; we swallow the
         // event when previewing, so do it ourselves. Selection panel auto-dismisses through the
         // PDFViewSelectionChanged → handleSelectionChanged → selectionRevision chain.
@@ -836,6 +1553,106 @@ final class DocumentSession {
             self.goToSelection(target)
         }
     }
+
+    /// Preview a clicked hyperref Figure/Table link in a floating panel instead of jumping away.
+    @discardableResult
+    func requestFigurePreview(
+        reference: FigureReference,
+        destination: PDFDestination,
+        anchor: NSRect
+    ) -> Bool {
+        guard let document else { return false }
+        let backingScale = pdfView?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        guard let content = FigurePreviewService.renderPreview(
+            reference: reference,
+            destination: destination,
+            in: document,
+            backingScale: backingScale
+        ) else {
+            return false
+        }
+        referencePreview = nil
+        dismissHighlightPreview()
+        figurePreview = FigurePreviewState(id: UUID(), content: content, anchor: anchor)
+        pdfView?.clearTextSelection()
+        return true
+    }
+
+    /// Locate the Figure/Table matching the current text selection and open it in the floating
+    /// preview panel (used by the selection floating card for PDFs without hyperref links).
+    func previewCurrentFigure() {
+        guard let document,
+              let reference = currentFigureReference,
+              let snapshot = selection else { return }
+        let sourcePage = snapshot.pageIndex
+        let generation = openGeneration
+        let anchor = selectionScreenRect()
+            ?? pdfViewScreenFrame().map { NSRect(x: $0.midX, y: $0.midY, width: 1, height: 1) }
+            ?? NSRect(x: 400, y: 400, width: 1, height: 1)
+        let backingScale = pdfView?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+
+        figureJumpTask?.cancel()
+        figureJumpTask = Task { [weak self] in
+            let target = await FigureJumpService.locate(reference, in: document, excluding: sourcePage)
+            guard !Task.isCancelled, let self, let target,
+                  self.openGeneration == generation, self.document === document else { return }
+            self.pdfView?.clearTextSelection()
+            self.selection = nil
+            if let content = FigurePreviewService.renderPreview(
+                reference: reference,
+                selection: target,
+                in: document,
+                backingScale: backingScale
+            ) {
+                self.referencePreview = nil
+                self.dismissHighlightPreview()
+                self.figurePreview = FigurePreviewState(id: UUID(), content: content, anchor: anchor)
+            } else {
+                self.goToSelection(target)
+            }
+        }
+    }
+
+    func toggleFigurePreviewPin() {
+        guard var current = figurePreview else { return }
+        current.isPinned.toggle()
+        figurePreview = current
+    }
+
+    func toggleFigurePreviewFullPage() {
+        guard var current = figurePreview else { return }
+        current.showsFullPage.toggle()
+        if current.showsFullPage,
+           current.content.fullPageImage == nil,
+           let page = document?.page(at: current.content.pageIndex) {
+            let backingScale = pdfView?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            current.content.fullPageImage = FigurePreviewService.renderFullPage(
+                of: page,
+                backingScale: backingScale
+            )
+        }
+        figurePreview = current
+    }
+
+    func jumpToFigurePreview() {
+        guard let preview = figurePreview else { return }
+        figurePreview = nil
+        if let destination = preview.content.destination {
+            goToDestination(destination)
+        } else {
+            goToPage(preview.content.pageIndex)
+        }
+    }
+
+    func dismissFigurePreview() {
+        figurePreview = nil
+    }
+
+    func dismissFigurePreviewIfUnpinned() {
+        if figurePreview?.isPinned == false {
+            figurePreview = nil
+        }
+    }
     @ObservationIgnored private var figureJumpTask: Task<Void, Never>?
 
     // MARK: - Translation
@@ -853,8 +1670,27 @@ final class DocumentSession {
             notices.post(.transient(SelectionLimits.tooLongMessage(for: "翻译")))
             return
         }
+        let generation = openGeneration
+        let cleaned = TextCleaner.clean(snapshot.rawText)
+        let pageIndex = snapshot.pageIndex
         isTranslationInspectorVisible = true
-        translation.translate(snapshot: snapshot, documentId: documentId)
+        translation.translate(snapshot: snapshot, documentId: documentId) { [weak self] saved in
+            guard let self, self.openGeneration == generation, !cleaned.isEmpty else { return }
+            let matchingGroups = self.highlights
+                .filter { $0.pageIndex == pageIndex && $0.cleanedText == cleaned }
+                .map(\.groupId)
+            for groupId in matchingGroups {
+                self.applyBoundTranslation(saved, toGroupId: groupId)
+                if let translationId = saved.id {
+                    Task {
+                        try? await self.annotationRepository.updateTranslationId(
+                            groupId: groupId,
+                            translationId: translationId
+                        )
+                    }
+                }
+            }
+        }
     }
 
     func cancelTranslation() {
@@ -876,13 +1712,20 @@ final class DocumentSession {
         translation.retranslate()
     }
 
-    /// Copy the current selection. An oversized one has no assembled text, so copying it here would
-    /// blank the clipboard; the card hides its copy button then and ⌘C stays with PDFView.
+    /// Copy the current selection cleaned via `TextCleaner` (fixes PDF hyphenated line breaks and
+    /// visual line wraps). ⌘C in the PDF view remains native PDFKit verbatim copy. An oversized
+    /// selection has no assembled text, so the card hides its copy button then.
     func copyCurrentSelection() {
         guard let snapshot = selection, !snapshot.isTooLong else { return }
+        let text = Self.cleanedCopyText(for: snapshot)
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(snapshot.rawText, forType: .string)
+        pb.setString(text, forType: .string)
+    }
+
+    static func cleanedCopyText(for snapshot: SelectionSnapshot) -> String {
+        let cleaned = TextCleaner.clean(snapshot.rawText)
+        return cleaned.isEmpty ? snapshot.rawText : cleaned
     }
 
     /// The current translation output, but only when it belongs to the current selection.
@@ -949,6 +1792,11 @@ final class DocumentSession {
             do {
                 try await repository.delete(groupId: groupId)
                 service.removeRuntimeAnnotations(groupId: groupId)
+                guard let self, self.openGeneration == generation else { return }
+                self.highlights.removeAll { $0.groupId == groupId }
+                if self.highlightPreview?.item.groupId == groupId {
+                    self.dismissHighlightPreview()
+                }
             } catch {
                 guard let self, self.openGeneration == generation else { return }
                 self.notices.post(.transient("无法删除高亮，原标注已保留：\(error.localizedDescription)"))
@@ -960,7 +1808,9 @@ final class DocumentSession {
         let repository = annotationRepository
         Task { [weak self] in
             do {
-                let text = try await repository.concatenatedSelectedText(groupId: groupId)
+                let raw = try await repository.concatenatedSelectedText(groupId: groupId)
+                let cleaned = TextCleaner.clean(raw)
+                let text = cleaned.isEmpty ? raw : cleaned
                 guard !text.isEmpty else { return }
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
@@ -977,21 +1827,42 @@ final class DocumentSession {
         let direction: PDFPageWarmupDirection = index > currentPageIndex ? .forward : .backward
         currentPageIndex = index
         lastWarmupDirection = direction
-        updateActiveOutlineItem()
+        if isSidebarVisible && sidebarTab == .outline {
+            updateActiveOutlineItem()
+        }
         // A reference preview is anchored to a fixed screen point; once the page underneath it
         // changes it's pointing at nothing — dismiss instead of lingering over new content.
         if referencePreview != nil {
             referencePreview = nil
         }
+        if highlightPreview != nil || hoveredHighlightGroupId != nil {
+            dismissHighlightPreview()
+        }
+        if figurePreview != nil {
+            dismissFigurePreviewIfUnpinned()
+        }
         scheduleSave()
-        schedulePageWarmup(direction: direction, delayMilliseconds: 160)
+        if !isScrollActive {
+            schedulePageWarmup(direction: direction, delayMilliseconds: 260)
+        }
     }
 
     func handleScaleChanged(_ factor: CGFloat) {
         scaleFactor = factor
+        let rounded = Int((factor * 100).rounded())
+        if displayedZoomPercent != rounded {
+            displayedZoomPercent = rounded
+        }
         scheduleSave()
         // PDFViewScaleChanged fires continuously during pinch / Cmd-scroll zoom; debounce here
-        // instead of re-creating the warmup service's DispatchWorkItem on every tick.
+        // instead of re-creating the warmup service's DispatchWorkItem on every tick. When zoomed
+        // in heavily (> 1.8x) to inspect figures, skip background full-page warmup so it doesn't
+        // contend with PDFView's high-DPI tile rasterizer.
+        if factor > 1.8 || isOverviewGridActive {
+            scaleWarmupDebouncer.cancel()
+            pageWarmup.cancelPending()
+            return
+        }
         scaleWarmupDebouncer.call(after: .milliseconds(250)) { [weak self] in
             self?.schedulePageWarmup(direction: .both, delayMilliseconds: 0)
         }
@@ -999,20 +1870,33 @@ final class DocumentSession {
 
     func handleScrollActivity() {
         guard document != nil else { return }
-        isScrollActive = true
+        if !isScrollActive {
+            isScrollActive = true
+            pageWarmup.cancelPending()
+        }
         if !isViewportScrolling {
             isViewportScrolling = true
         }
         if referencePreview != nil {
             referencePreview = nil
         }
-        // We do NOT cancel pending warmup here. Boundschange fires continuously during inertial
-        // momentum; cancelling would also kill the warmup DidEndLiveScroll just scheduled, which
-        // is the one we most want to run. Warmup is on a background QoS queue and won't fight
-        // PDFView's main-thread rendering.
+        if highlightPreview != nil || hoveredHighlightGroupId != nil {
+            dismissHighlightPreview()
+        }
+        if figurePreview != nil {
+            dismissFigurePreviewIfUnpinned()
+        }
         scrollIdleDebouncer.call(after: .milliseconds(220)) { [weak self] in
             self?.handleScrollIdle()
         }
+    }
+
+    func cancelActivePageWarmup() {
+        pageWarmup.cancelPending()
+    }
+
+    func noteScrollDirection(_ direction: PDFPageWarmupDirection) {
+        lastWarmupDirection = direction
     }
 
     func handleSelectionChanged(_ snapshot: SelectionSnapshot?) {
@@ -1028,6 +1912,9 @@ final class DocumentSession {
         // auto-action below respects the user's "划词后" setting.
         selection = snapshot
         selectionRevision += 1
+        if snapshot != nil {
+            dismissHighlightPreview()
+        }
 
         scheduleAutoSelectionActionIfNeeded(for: snapshot)
     }
@@ -1149,9 +2036,11 @@ final class DocumentSession {
     private func handleScrollIdle() {
         isScrollActive = false
         isViewportScrolling = false
-        updateActiveOutlineItem()
+        if isSidebarVisible && sidebarTab == .outline {
+            updateActiveOutlineItem()
+        }
         scheduleSave()
-        schedulePageWarmup(direction: lastWarmupDirection, delayMilliseconds: 100)
+        schedulePageWarmup(direction: lastWarmupDirection, delayMilliseconds: 220)
     }
 
     /// Public warmup entry point used by the bridge layer (LiveScroll notifications).
@@ -1175,29 +2064,15 @@ final class DocumentSession {
         )
     }
 
-    /// Size to ask PDFKit for when pre-rasterizing neighbouring pages. We aim for the actual
-    /// pixel footprint the page would occupy if it were on screen right now (visible width ×
-    /// scaleFactor × backingScale), so the bitmap PDFKit caches matches the size it'll need to
-    /// blit when the user scrolls there. Falls back to conservative defaults until layout settles.
+    /// Estimate the page's pixel size once (PDF points × PDFView scale × backing scale).
+    /// The service applies its raster budget; never multiply the already-scaled viewport width
+    /// by the zoom again. Visible PDF rendering remains entirely under PDFView's control.
     private func warmupThumbnailSize() -> CGSize {
         let backingScale = pdfView?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
-        let viewWidth = pdfView?.bounds.width ?? 800
-        // Cap the effective zoom at 2x: beyond that a neighbouring page never enters the viewport
-        // whole, and an 8x warmup would rasterize a five-digit-pixel-wide bitmap (hundreds of MB)
-        // for near-zero prefetch value. The absolute width cap is a second safety net.
-        let effectiveScale = min(max(scaleFactor, 0.5), 2.0)
-        let width = min(max(viewWidth * effectiveScale * backingScale, 600), 4000)
-
-        // Use the current page's aspect ratio when available so the size we pass roughly matches
-        // the page PDFView is about to draw. PDFKit clamps to the page's own aspect anyway, but
-        // a closer hint avoids wasted work on portrait/landscape mismatches.
-        let aspect: CGFloat
-        if let document, let page = document.page(at: currentPageIndex) {
-            let bounds = page.bounds(for: .cropBox)
-            aspect = bounds.width > 0 ? bounds.height / bounds.width : 1.4
-        } else {
-            aspect = 1.4
-        }
-        return CGSize(width: width, height: width * aspect)
+        let pageSize = document?.page(at: currentPageIndex)?.bounds(for: .cropBox).size
+            ?? CGSize(width: 600, height: 840)
+        let scale = max(scaleFactor, 0.5) * backingScale
+        return PDFPageWarmupService.boundedSize(CGSize(width: pageSize.width * scale,
+                                                     height: pageSize.height * scale))
     }
 }

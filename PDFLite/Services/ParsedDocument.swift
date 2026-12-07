@@ -13,6 +13,14 @@ struct ParsedDocument: @unchecked Sendable {
 
     static func parse(url: URL) -> ParsedDocument? {
         guard let doc = PDFDocument(url: url) else { return nil }
+        return parse(document: doc)
+    }
+
+    static func parse(document doc: PDFDocument) -> ParsedDocument {
+        // Locked PDFs expose neither outline nor page text until unlocked; skip sampling them.
+        if doc.isLocked {
+            return ParsedDocument(document: doc, outline: nil, isLikelyScanned: false)
+        }
         let outline = doc.outlineRoot.flatMap { OutlineItem(outline: $0) }
         var hasText = false
         for index in 0..<min(5, doc.pageCount) where !hasText {

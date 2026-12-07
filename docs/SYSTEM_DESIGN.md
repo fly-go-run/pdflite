@@ -1,7 +1,7 @@
 # PDFLite 系统设计方案
 
 状态：唯一权威设计文档，后续 AI coding 以本文为准  
-更新时间：2026-09-29
+更新时间：2026-10-25
 
 本文档是 PDFLite 第一版的唯一权威设计文档。后续 AI coding、架构 review、Phase 拆分、依赖判断、参考项目选择，都以本文为准。`AGENTS.md` 只作为入口文件，旧方案文档放入 `docs/archive/`，不得作为实现基准。
 
@@ -18,6 +18,21 @@
 5. 设计外增强：Settings 窗口（DeepSeek 配置 + 快捷键自定义 + 速查 tab）、ReaderSettings、PDFPageWarmupService（滚动预热）、工具栏并入标题栏、NavigationSplitView 三栏、底部浮动 capsule（页码/缩放）、NSVisualEffectView 材质统一。
 
 Phase 5 书架已交付。第一版已基本闭环，后续以质量、性能、bug 修复为主。
+
+2026-12-07 体验闭环批次（已交付；366 项 XCTest，构建零警告，未引入依赖，未改数据库 schema）：
+
+1. 标注闭环：侧栏新增第 3 个 Tab「标注」（`Sidebar/AnnotationsSidebar.swift` + `Services/HighlightItem.swift`），按阅读顺序聚合跨页高亮，点击精确定位到首行坐标并入返回栈；底部提供一键「复制为 Markdown」（可选附译文）。`ReaderPDFView` 通过单视图 `NSTrackingArea` + 260ms 驻留防抖实现悬停高亮浮出绑定译文（`HighlightPreviewPanelController.swift`），读译文时 `translation_id` 优先并以清洗后 `source_text` 兜底查询缓存（兼容默认关闭自动翻译与“先翻译后高亮”）；右键高亮新增「在面板中查看译文 / 翻译此高亮」。
+2. 搜索结果上下文列表：侧栏在搜索激活时动态切为 `Sidebar/SearchResultsSidebar.swift`（不增第 4 个常驻 Tab，可点“返回”切回原 Tab，搜索栏补入侧栏开关按钮）；`Search/SearchResultSnippet.swift` 仅对可见行懒提取上下文片段，不影响 2000 条结果的流式搜索性能。
+3. 三个体验小修与文案统一：浮卡与高亮右键复制接入 `TextCleaner.clean`（`⌘C` 保持 PDFKit 原生）；加密 PDF 改为弹窗调用 `PDFDocument.unlock(withPassword:)` 解锁并续跑正常打开流水线；书架封面底部增加基于 SQLite `last_page/page_count` 的细进度条（第 1 页与单页保持安静），最近文件上限提至 30；统一 `Shortcuts.swift` 与 `SidebarTab` 中的中英混排文案。
+4. 图表悬浮预览：`Services/FigurePreviewService.swift` 识别 `\cref` 与 `Figure~\ref`（通过 `ReaderPDFView` 捕获链接左侧 `leadingContext`）两类 hyperref 内部链接，结合目标页题注布局区分 `hypcap` / 无 `hypcap`（Figure 向上、Table 向下）以及双栏左右单栏/通栏裁切，以 `PDFPage.draw(with: .cropBox, to:)` 渲染 2× 高清裁切图与整页图；`FigurePreviewPanelController.swift` 提供可拖动、可缩放、支持「局部 / 整页」切换、「固定」对照（固定后滚屏与翻页不关闭）和一键「跳转」（入返回栈）的悬浮窗；无链接 PDF 划词选中 `Figure N / Table N` 也可通过浮卡「预览」触发同一套浮窗。
+5. 翻译面板视觉与体验升级：`TranslationInspector.swift` 去掉冗余标题栏，顶部单行整合页码（可点击跳回）与纯图标操作（复制带已复制反馈 / 重新翻译 / 顺手高亮；流式时原位切为取消，末尾内联光标，不额外占状态行）；原文改为带左竖线的两行灰色引文（点击可展开全文）；译文提至 15pt / 约 1.8 倍行高并支持短段呼吸感排版，下方保留克制留白；`ReaderView.swift` 增加可拖拽调宽分隔条（260–520pt 持久化至 `ReaderSettings.inspectorWidth`）；`PromptBuilder.swift` 优化去机翻腔、专业术语保留与短词（1–3 词）简明学术释义。
+
+2026-10-25 内存维护（Phase 6–8 后续，不新增依赖）：
+
+1. 保留邻页预热的方向、页数与触发时机，预热位图限制为最长边 2048、总面积 250 万像素；正文仍由 PDFView 按原有分辨率与缩放渲染。尺寸从页面点数 × 缩放 × 屏幕倍率计算，不再将视口宽度重复乘缩放。Apple 未承诺 PDFView 复用 thumbnail 位图，因此预热仅作为字体/图片等资源的尽力预加载。
+2. 预热工作在共享低优先级串行队列执行，最近 12 个页码/尺寸去重（不持有页面、位图），更高分辨率请求会重做；换文档时失效。调度在 MainActor，独立加锁取消令牌允许旧任务在当前页结束后停止；排队任务弱引用文档，不延长已关文档的生命周期。
+3. 书架冷封面通过后台串行队列生成，每张独立 autoreleasepool，避免多份 PDF 解码工作集同时叠加；封面清晰度、同 key 请求合并、内存/磁盘缓存策略保持不变。
+4. 复现工具：`tools/MemoryBenchmark.swift`，以 Release 优化与 Swift 6 编译，使用生成的临时 PDF/缓存。运行中每 10ms 采样 physical footprint；真实 PDFView 在 200% 下往返翻页并移动滚动视口。该指标包含主线程操作/调度延迟，不等同于屏幕合成帧率。
 
 2026-09 质量维护（Phase 6–8 后续，已完成）：
 
@@ -955,6 +970,29 @@ SearchState
 3. 缩放时 UI 是否阻塞。
 4. 大 PDF 内存占用。
 5. 快速选择和取消翻译是否泄漏任务。
+
+2026-10-25 内存对照（macOS 27.0.1 / arm64；旧版为 `2c40be9`；每组独立进程，交替顺序各 3 次，以下为中位数）：
+
+| 场景 | 旧版峰值 | 优化后峰值 | 主线程延迟 P95（旧 → 新） |
+|---|---:|---:|---:|
+| 24 页图片/矢量压力样本，200% 往返阅读 | 1496.6 MiB | 936.8 MiB | 1.43 → 1.39 ms |
+| 本地 FlashAttention 论文副本，200% 往返阅读 | 440.5 MiB | 339.3 MiB | 1.42 → 1.42 ms |
+| 10 份冷封面同时请求 | 37.7 MiB | 19.9 MiB | 不适用 |
+
+两组阅读的全部测量均未出现 >50ms 的主线程操作/额外调度延迟。冷封面全部完成由约 0.09s 变为 0.38s，逐张渐显；已有磁盘缓存仍直接读取。此表为受控场景，不代表任意 PDF 的上限，也不解释单页文档首次启动时的历史峰值。
+
+基准复现（只在独立进程、无并行编译/测试时比较）：
+
+```bash
+swiftc -O -swift-version 6 -parse-as-library tools/MemoryBenchmark.swift \
+  PDFLite/Services/PDFPageWarmupService.swift PDFLite/Recent/ThumbnailCache.swift \
+  PDFLite/Persistence/AppPaths.swift -o build/memory-benchmark
+build/memory-benchmark generate build/memory-fixtures
+build/memory-benchmark reader build/memory-fixtures 4000
+build/memory-benchmark covers build/memory-fixtures
+```
+
+`reader` 的 4000 是输入请求尺寸，新版服务会应用预算；旧版对照需用对应提交的两个服务源码编译同一工具。真实论文测试在临时目录放入 `paper.pdf`，不使用 DocumentSession 或用户 SQLite。新增回归覆盖位图预算、单/双页预热范围、去重与分辨率升级、取消/换文档/关闭释放，以及封面并发合并和磁盘缓存回读。本批完整 356 项 XCTest 全部通过，Release 构建成功；仅有 Xcode 对未使用 AppIntents 的元数据提取提示，无 Swift 编译警告。
 
 ## 12. AI Coding 执行纪律
 

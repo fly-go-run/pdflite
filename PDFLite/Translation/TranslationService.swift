@@ -89,6 +89,28 @@ final class TranslationService {
         lastRequestOnSaved = nil
     }
 
+    /// Show an already-saved translation (e.g. from a highlight) in the right-side Inspector
+    /// without hitting the network. Drops `lastRequestSnapshot` so "重新翻译" isn't offered for a
+    /// non-selection snapshot.
+    func displaySaved(sourceText: String, cleanedText: String, targetText: String, pageIndex: Int?) {
+        cancelInFlight()
+        lastRequestSnapshot = nil
+        lastRequestDocumentId = nil
+        lastRequestOnSaved = nil
+        let now = Date()
+        current = TranslationOutput(
+            sourceText: sourceText,
+            cleanedText: cleanedText,
+            pageIndex: pageIndex,
+            partial: targetText,
+            isStreaming: false,
+            fromCache: true,
+            errorMessage: nil,
+            startedAt: now,
+            completedAt: now
+        )
+    }
+
     /// True when the current output is an error and we still know what was requested.
     var canRetry: Bool {
         current?.errorMessage != nil && lastRequestSnapshot != nil

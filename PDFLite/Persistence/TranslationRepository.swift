@@ -19,6 +19,51 @@ final class TranslationRepository: Sendable {
         }
     }
 
+    func find(byId id: Int64) async throws -> TranslationRecord? {
+        try await db.writer.read { db in
+            try TranslationRecord
+                .filter(Column("id") == id)
+                .fetchOne(db)
+        }
+    }
+
+    func findByIds(_ ids: [Int64]) async throws -> [Int64: TranslationRecord] {
+        let unique = Array(Set(ids))
+        guard !unique.isEmpty else { return [:] }
+        return try await db.writer.read { db in
+            let rows = try TranslationRecord
+                .filter(unique.contains(Column("id")))
+                .fetchAll(db)
+            var result: [Int64: TranslationRecord] = [:]
+            result.reserveCapacity(rows.count)
+            for row in rows {
+                if let id = row.id {
+                    result[id] = row
+                }
+            }
+            return result
+        }
+    }
+
+    /// Latest translation per cleaned `source_text`. Used as a fallback for highlights created when
+    /// `autoTranslateOnHighlight` was off (or when the user translated before highlighting).
+    func findLatest(bySourceTexts texts: [String]) async throws -> [String: TranslationRecord] {
+        let unique = Array(Set(texts.filter { !$0.isEmpty }))
+        guard !unique.isEmpty else { return [:] }
+        return try await db.writer.read { db in
+            let rows = try TranslationRecord
+                .filter(unique.contains(Column("source_text")))
+                .order(Column("created_at").desc)
+                .fetchAll(db)
+            var result: [String: TranslationRecord] = [:]
+            result.reserveCapacity(unique.count)
+            for row in rows where result[row.sourceText] == nil {
+                result[row.sourceText] = row
+            }
+            return result
+        }
+    }
+
     func findInDocument(textHash: String, documentId: Int64, pageIndex: Int?) async throws -> TranslationRecord? {
         try await db.writer.read { db in
             var request = TranslationRecord

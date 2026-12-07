@@ -3,6 +3,7 @@ import SwiftUI
 
 struct BookshelfCard: View {
     let recent: RecentFile
+    var progress: DocumentRepository.ReadingProgress? = nil
     /// The window is already opening a file. Clicking another card meanwhile would route the
     /// second open into a new window, so the card is inert until the first open settles.
     var isOpeningDocument: Bool = false
@@ -78,6 +79,20 @@ struct BookshelfCard: View {
             }
         }
         .frame(width: 130, height: 170)
+        .overlay(alignment: .bottom) {
+            if let fraction = progress?.fraction {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.12))
+                        Rectangle()
+                            .fill(Color.accentColor.opacity(0.85))
+                            .frame(width: max(4, geo.size.width * fraction))
+                    }
+                }
+                .frame(height: 3)
+            }
+        }
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 6, style: .continuous)

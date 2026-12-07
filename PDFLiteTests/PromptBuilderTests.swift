@@ -21,4 +21,14 @@ final class PromptBuilderTests: XCTestCase {
         XCTAssertTrue(messages[0]["content"]?.contains("日本語") == true)
         XCTAssertTrue(messages[1]["content"]?.hasSuffix("Some source.") == true)
     }
+
+    func testShortTermDetectionDistinguishesTermsFromSentences() {
+        XCTAssertTrue(PromptBuilder.isShortTerm("lookahead"))
+        XCTAssertTrue(PromptBuilder.isShortTerm("all-gather"))
+        XCTAssertTrue(PromptBuilder.isShortTerm("selective recomputation"))
+        XCTAssertFalse(PromptBuilder.isShortTerm("Hello."))
+        XCTAssertFalse(PromptBuilder.isShortTerm("We bound host submission lookahead."))
+        XCTAssertFalse(PromptBuilder.isShortTerm("line one\nline two"))
+        XCTAssertFalse(PromptBuilder.isShortTerm("   "))
+    }
 }

@@ -212,12 +212,16 @@ final class ReaderSettings {
 
     /// Allowed trackpad scroll-speed multipliers. 1.0 = native macOS distance per swipe.
     static let scrollSpeedRange: ClosedRange<Double> = 1.0...3.0
+    /// Allowed right-side translation inspector widths in points.
+    static let inspectorWidthRange: ClosedRange<Double> = 260...520
+    static let defaultInspectorWidth: Double = 340
 
     private enum Key {
         static let autoTranslateOnHighlight = "pdflite.autoTranslateOnHighlight"
         static let selectionAutoAction = "pdflite.selectionAutoAction"
         static let appearanceMode = "pdflite.appearanceMode"
         static let scrollSpeed = "pdflite.scrollSpeed"
+        static let inspectorWidth = "pdflite.inspectorWidth"
     }
 
     var autoTranslateOnHighlight: Bool {
@@ -265,6 +269,19 @@ final class ReaderSettings {
         }
     }
 
+    var inspectorWidth: Double {
+        didSet {
+            let clamped = min(max(inspectorWidth, Self.inspectorWidthRange.lowerBound),
+                              Self.inspectorWidthRange.upperBound)
+            if clamped != inspectorWidth {
+                inspectorWidth = clamped
+                return
+            }
+            guard oldValue != inspectorWidth else { return }
+            UserDefaults.standard.set(inspectorWidth, forKey: Key.inspectorWidth)
+        }
+    }
+
     init() {
         let defaults = UserDefaults.standard
         // bool(forKey:) returns false when the key is absent — that's our intended default.
@@ -287,5 +304,10 @@ final class ReaderSettings {
             ? min(max(storedScrollSpeed, Self.scrollSpeedRange.lowerBound),
                   Self.scrollSpeedRange.upperBound)
             : 1.0
+        let storedInspectorWidth = defaults.double(forKey: Key.inspectorWidth)
+        inspectorWidth = storedInspectorWidth > 0
+            ? min(max(storedInspectorWidth, Self.inspectorWidthRange.lowerBound),
+                  Self.inspectorWidthRange.upperBound)
+            : Self.defaultInspectorWidth
     }
 }

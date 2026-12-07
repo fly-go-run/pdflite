@@ -22,6 +22,7 @@ struct SearchBar: View {
                     if newValue.isEmpty {
                         session.search.clear()
                     } else {
+                        session.isSearchResultsSidebarHidden = false
                         scheduleSearch()
                     }
                 }
@@ -55,6 +56,24 @@ struct SearchBar: View {
                 }
                 .help("下一个匹配 (⌘G，或 Return)")
                 .accessibilityLabel("下一个匹配")
+
+                Button {
+                    if session.isSidebarVisible && session.showsSearchResultsSidebar {
+                        session.isSidebarVisible = false
+                    } else {
+                        session.isSearchResultsSidebarHidden = false
+                        session.isSidebarVisible = true
+                    }
+                } label: {
+                    Image(systemName: "list.bullet.rectangle")
+                        .foregroundStyle(
+                            session.isSidebarVisible && session.showsSearchResultsSidebar
+                                ? Color.accentColor
+                                : Color.primary
+                        )
+                }
+                .help("在侧栏显示所有搜索结果")
+                .accessibilityLabel("在侧栏显示所有搜索结果")
             } else if session.search.isSearching {
                 ProgressView()
                     .controlSize(.small)

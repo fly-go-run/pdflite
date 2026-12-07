@@ -33,13 +33,15 @@ final class RecentFilesService {
 
     private let logger = Logger(subsystem: "com.pdflite.app", category: "RecentFiles")
     private let storageKey = "RecentFiles.v1"
-    private let maxItems = 10
+    static let defaultMaxItems = 30
+    private let maxItems: Int
     private let defaults: UserDefaults
 
     private(set) var recentFiles: [RecentFile] = []
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, maxItems: Int = RecentFilesService.defaultMaxItems) {
         self.defaults = defaults
+        self.maxItems = max(1, maxItems)
         load()
     }
 

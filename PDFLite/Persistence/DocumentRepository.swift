@@ -107,4 +107,37 @@ final class DocumentRepository: Sendable {
                 .fetchOne(db)
         }
     }
+
+    /// Lightweight reading progress snapshot for bookshelf cards. Keyed by `url.standardizedFileURL.path`.
+    struct ReadingProgress: Equatable, Sendable {
+        let lastPage: Int
+        let pageCount: Int
+
+        /// Progress fraction (0...1) once the reader has moved past page 1 of a multi-page PDF.
+        /// Nil on page 1 or single-page docs so unopened/cover-only cards stay visually quiet.
+        var fraction: Double? {
+            guard pageCount > 1, lastPage > 0 else { return nil }
+            return min(max(Double(lastPage + 1) / Double(pageCount), 0), 1)
+        }
+    }
+
+    func readingProgress(forURLs urls: [URL]) async throws -> [String: ReadingProgress] {
+        let paths = Array(Set(urls.map { $0.standardizedFileURL.path }))
+        guard !paths.isEmpty else { return [:] }
+        return try await db.writer.read { db in
+            let records = try DocumentRecord
+                .filter(paths.contains(Column("file_url")))
+                .order(Column("updated_at").desc)
+                .fetchAll(db)
+            var result: [String: ReadingProgress] = [:]
+            result.reserveCapacity(records.count)
+            for record in records where result[record.fileURL] == nil {
+                result[record.fileURL] = ReadingProgress(
+                    lastPage: record.lastPage,
+                    pageCount: record.pageCount
+                )
+            }
+            return result
+        }
+    }
 }

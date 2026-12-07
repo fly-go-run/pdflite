@@ -91,8 +91,10 @@ final class ReferenceIndex {
         var runningOffset = (trailing as NSString).length
         for index in (header.pageIndex + 1)..<document.pageCount {
             if Task.isCancelled { return [:] }
-            guard let pageString = document.page(at: index)?.string,
-                  !pageString.isEmpty else { continue }
+            let pageString: String? = autoreleasepool {
+                document.page(at: index)?.string
+            }
+            guard let pageString, !pageString.isEmpty else { continue }
             pageOffsets.append((runningOffset + 1, index))
             combined.append("\n")
             combined.append(pageString)
@@ -117,12 +119,16 @@ final class ReferenceIndex {
         let firstCandidate = max(0, document.pageCount - headerScanWindow)
         for index in stride(from: document.pageCount - 1, through: firstCandidate, by: -1) {
             if Task.isCancelled { return nil }
-            guard let pageString = document.page(at: index)?.string,
-                  !pageString.isEmpty else { continue }
-            let range = NSRange(location: 0, length: (pageString as NSString).length)
-            if let match = ReferenceIndex.headerPattern.matches(in: pageString, range: range).last {
-                return HeaderHit(pageIndex: index, pageString: pageString, headerRange: match.range)
+            let hit: HeaderHit? = autoreleasepool {
+                guard let pageString = document.page(at: index)?.string,
+                      !pageString.isEmpty else { return nil }
+                let range = NSRange(location: 0, length: (pageString as NSString).length)
+                if let match = ReferenceIndex.headerPattern.matches(in: pageString, range: range).last {
+                    return HeaderHit(pageIndex: index, pageString: pageString, headerRange: match.range)
+                }
+                return nil
             }
+            if let hit { return hit }
         }
         return nil
     }

@@ -162,7 +162,7 @@ private struct ViewMenuItems: View {
 
     var body: some View {
         // Read during body (not in the Binding's `get`) so the checkmark follows the toolbar picker.
-        let displayMode = session?.displayMode ?? .singlePageContinuous
+        let layout = session?.layoutSelection ?? .singlePageContinuous
 
         Divider()
 
@@ -185,11 +185,12 @@ private struct ViewMenuItems: View {
         Divider()
 
         Picker("页面布局", selection: Binding(
-            get: { displayMode },
-            set: { session?.displayMode = $0 }
+            get: { layout },
+            set: { session?.layoutSelection = $0 }
         )) {
-            Text("单页连续").tag(PDFDisplayMode.singlePageContinuous)
-            Text("双页连续").tag(PDFDisplayMode.twoUpContinuous)
+            Text("单页连续").tag(ReaderLayoutSelection.singlePageContinuous)
+            Text("双页连续").tag(ReaderLayoutSelection.twoUpContinuous)
+            Text("多栏总览").tag(ReaderLayoutSelection.multiColumn)
         }
         .pickerStyle(.inline)
         .disabled(session?.hasDocument != true)

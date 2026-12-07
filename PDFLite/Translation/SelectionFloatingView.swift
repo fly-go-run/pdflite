@@ -68,11 +68,11 @@ struct SelectionFloatingView: View {
             }
             HStack(spacing: 3) {
                 if let figureReference {
-                    // Figure jump always carries its label — an arrow alone wouldn't say "Fig 3".
+                    // Figure preview always carries its label — an icon alone wouldn't say "Fig 3".
                     actionButton(
-                        systemName: "arrow.right.circle",
-                        title: "跳到 \(figureReference.canonicalLabel)",
-                        helpText: "跳到 \(figureReference.canonicalLabel)",
+                        systemName: "eye",
+                        title: "预览 \(figureReference.canonicalLabel)",
+                        helpText: "悬浮预览 \(figureReference.canonicalLabel)（预览窗内可固定对照或跳转）",
                         action: onJumpToFigure,
                         forceLabel: true
                     )

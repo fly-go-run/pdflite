@@ -161,6 +161,12 @@ final class SearchService {
         if let current = currentSelection() { onNavigate?(current) }
     }
 
+    func select(at index: Int) {
+        guard results.indices.contains(index) else { return }
+        currentIndex = index
+        if let current = currentSelection() { onNavigate?(current) }
+    }
+
     func clear() {
         onClear?()
         debounceTask?.cancel()
