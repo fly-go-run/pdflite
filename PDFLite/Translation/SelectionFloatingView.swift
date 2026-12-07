@@ -33,10 +33,11 @@ struct SelectionFloatingView: View {
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 7)
-        // Near-opaque, with a hairline that shows on a white page: a thin material let the
-        // text and equations behind the card bleed into its buttons.
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12)))
+        // Opaque, like a system menu: any material over a white page mixes into flat gray, and
+        // its vibrancy washes the labels out to gray as well. White in light mode, dark gray in
+        // dark mode; the hairline and the panel's shadow lift it off the page.
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5))
         // Leading-aligned so the card's left edge is the panel's, which the controller puts at
         // the selection's start.
         .frame(
@@ -110,9 +111,11 @@ struct SelectionFloatingView: View {
             HStack(spacing: 4) {
                 Image(systemName: systemName)
                     .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
                 if showLabel {
                     Text(title)
                         .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                 }
             }
@@ -120,7 +123,7 @@ struct SelectionFloatingView: View {
             .padding(.vertical, 4)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(CardActionButtonStyle())
         .help(helpText)
     }
 
@@ -166,5 +169,27 @@ struct SelectionFloatingView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
+    }
+}
+
+/// Plain button with the menu-style feedback the card lacked: a faint fill on hover, a
+/// stronger one while pressed.
+private struct CardActionButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        CardActionButtonBody(configuration: configuration)
+    }
+}
+
+private struct CardActionButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    @State private var isHovering = false
+
+    var body: some View {
+        configuration.label
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(Color.primary.opacity(configuration.isPressed ? 0.12 : (isHovering ? 0.06 : 0)))
+            )
+            .onHover { isHovering = $0 }
     }
 }
