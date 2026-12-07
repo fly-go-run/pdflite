@@ -22,8 +22,9 @@ final class SelectionPanelController {
     /// translation can't flip an oversized selection's hint back into the action buttons.
     private var isSelectionTooLong = false
 
-    /// Show or move the panel so it sits just below `screenRect` (the screen-space bounds of the
-    /// current selection). Translation state, if any, is rendered in the preview area;
+    /// Show or move the panel so it sits just above `screenRect` (the screen-space bounds of the
+    /// current selection), its leading edge at `startX` (where the selection begins), kept inside
+    /// `viewport` (the PDF view's screen frame). Translation state, if any, is rendered in the preview area;
     /// `figureReference` is non-nil when the selection looks like "Figure 3" / "Table 2" and
     /// adds a jump button to the action row. `selectionTooLong` swaps the action row for a
     /// one-line hint.
@@ -33,6 +34,8 @@ final class SelectionPanelController {
         figureReference: FigureReference?,
         inspectorOpen: Bool,
         selectionTooLong: Bool = false,
+        startX: CGFloat? = nil,
+        viewport: NSRect? = nil,
         ownerWindow: NSWindow?
     ) {
         isSelectionTooLong = selectionTooLong
@@ -55,7 +58,7 @@ final class SelectionPanelController {
             inspectorOpen: inspectorOpen,
             selectionTooLong: selectionTooLong
         )
-        let origin = clampedOrigin(for: size, near: screenRect)
+        let origin = clampedOrigin(for: size, near: screenRect, startX: startX, viewport: viewport)
         panel.setFrame(NSRect(origin: origin, size: size), display: false)
         if !panel.isVisible {
             panel.orderFrontRegardless()
@@ -186,28 +189,43 @@ final class SelectionPanelController {
         return NSSize(width: width, height: hasPreview ? 72 : 44)
     }
 
-    /// Place the panel just below the selection rect, then clamp inside the screen the rect
-    /// belongs to so it can't fall behind the menu bar / dock / off-display.
-    private func clampedOrigin(for panelSize: NSSize, near rect: NSRect) -> NSPoint {
+    /// Place the panel above the selection, leading edge at where the selection starts: the text
+    /// below a selection is what the reader reads next, the text above has already been read.
+    /// Flip below the selection only when there's no room above, then clamp inside the PDF view
+    /// (so the card never covers the toolbar) and the screen the rect belongs to.
+    private func clampedOrigin(
+        for panelSize: NSSize,
+        near rect: NSRect,
+        startX: CGFloat?,
+        viewport: NSRect?
+    ) -> NSPoint {
         let screen = NSScreen.screens.first(where: { $0.frame.intersects(rect) })
             ?? NSScreen.main
             ?? NSScreen.screens.first
-        guard let screenFrame = screen?.visibleFrame else {
-            return NSPoint(x: rect.midX - panelSize.width / 2, y: rect.minY - panelSize.height - 8)
+        var bounds = screen?.visibleFrame ?? .infinite
+        if let viewport, bounds.intersects(viewport) {
+            bounds = bounds.intersection(viewport)
         }
+        return Self.panelOrigin(size: panelSize, selection: rect, startX: startX, bounds: bounds)
+    }
 
-        let preferredX = rect.midX - panelSize.width / 2
-        let preferredYBelow = rect.minY - panelSize.height - 8
-        // If there's no room below, flip above.
-        let yIfBelow = preferredYBelow >= screenFrame.minY ? preferredYBelow : rect.maxY + 8
-        var origin = NSPoint(x: preferredX, y: yIfBelow)
+    /// Pure placement math (screen coordinates, y up), split out for tests.
+    nonisolated static func panelOrigin(
+        size panelSize: NSSize,
+        selection rect: NSRect,
+        startX: CGFloat?,
+        bounds: NSRect
+    ) -> NSPoint {
+        let gap: CGFloat = 6
+        let margin: CGFloat = 4
+        let yAbove = rect.maxY + gap
+        let yBelow = rect.minY - panelSize.height - gap
+        let fitsAbove = yAbove + panelSize.height <= bounds.maxY - margin
+        var origin = NSPoint(x: startX ?? rect.minX, y: fitsAbove ? yAbove : yBelow)
 
-        let minX = screenFrame.minX + 4
-        let maxX = screenFrame.maxX - panelSize.width - 4
-        let minY = screenFrame.minY + 4
-        let maxY = screenFrame.maxY - panelSize.height - 4
-        origin.x = min(max(origin.x, minX), maxX)
-        origin.y = min(max(origin.y, minY), maxY)
+        guard !bounds.isInfinite else { return origin }
+        origin.x = min(max(origin.x, bounds.minX + margin), bounds.maxX - panelSize.width - margin)
+        origin.y = min(max(origin.y, bounds.minY + margin), bounds.maxY - panelSize.height - margin)
         return origin
     }
 }

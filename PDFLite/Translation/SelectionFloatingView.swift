@@ -33,12 +33,17 @@ struct SelectionFloatingView: View {
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 7)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.16)))
+        // Near-opaque, with a hairline that shows on a white page: a thin material let the
+        // text and equations behind the card bleed into its buttons.
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12)))
+        // Leading-aligned so the card's left edge is the panel's, which the controller puts at
+        // the selection's start.
         .frame(
             minWidth: inspectorOpen ? 130 : 220,
             idealWidth: inspectorOpen ? 180 : 300,
-            maxWidth: inspectorOpen ? 240 : 330
+            maxWidth: inspectorOpen ? 240 : 330,
+            alignment: .leading
         )
     }
 

@@ -921,6 +921,18 @@ final class DocumentSession {
         return window.convertToScreen(inWindow)
     }
 
+    /// Screen-space x where the selection starts (its first line's leading edge). The floating
+    /// card aligns to it rather than centering on the whole selection, which for a full-width
+    /// selection put the card mid-page, away from where the drag began or ended.
+    func selectionStartScreenX() -> CGFloat? {
+        guard let snapshot = selection,
+              let first = snapshot.lineRects.first,
+              let pdfView,
+              let window = pdfView.window else { return nil }
+        let inView = pdfView.convert(first, from: snapshot.page)
+        return window.convertToScreen(pdfView.convert(inView, to: nil)).minX
+    }
+
     /// The PDF view's frame in screen coordinates, used to decide whether an anchored panel's
     /// target is still visible in the viewport.
     func pdfViewScreenFrame() -> NSRect? {

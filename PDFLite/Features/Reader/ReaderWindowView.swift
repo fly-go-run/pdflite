@@ -184,6 +184,8 @@ struct ReaderWindowView: View {
             figureReference: session.currentFigureReference,
             inspectorOpen: session.isTranslationInspectorVisible,
             selectionTooLong: session.isSelectionTooLong,
+            startX: session.selectionStartScreenX(),
+            viewport: session.pdfViewScreenFrame(),
             ownerWindow: session.pdfView?.window
         )
     }
