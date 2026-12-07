@@ -40,9 +40,134 @@ struct OverviewZoomTrigger {
     let preGestureAutoScales: Bool
 }
 
-/// PDFView subclass that adds Command + scroll-wheel zoom and a right-click context menu for
-/// our highlight annotations. Everything else (touchpad pinch, regular scroll, text selection,
-/// most links) goes through PDFKit unchanged.
+/// Tracks smoothed trackpad scroll speed in screen points/second across 60 Hz and 120 Hz
+/// displays, so velocity-based scroll acceleration feels consistent regardless of refresh rate.
+struct ScrollVelocityTracker {
+    static let minDeltaTime: TimeInterval = 0.004
+    static let maxDeltaTime: TimeInterval = 0.050
+    static let nominalInitialDeltaTime: TimeInterval = 1.0 / 60.0
+    static let idleResetGap: TimeInterval = 0.120
+    /// Faster attack than release: flicks accelerate immediately, momentum glides smoothly down.
+    static let attackTimeConstant: TimeInterval = 0.022
+    static let releaseTimeConstant: TimeInterval = 0.055
+
+    private(set) var smoothedVelocity: CGFloat = 0
+    private var lastTimestamp: TimeInterval?
+
+    mutating func reset() {
+        smoothedVelocity = 0
+        lastTimestamp = nil
+    }
+
+    /// Feeds one trackpad scroll event and returns the smoothed velocity in screen points/second.
+    mutating func sample(
+        deltaX: CGFloat,
+        deltaY: CGFloat,
+        timestamp: TimeInterval,
+        phase: NSEvent.Phase,
+        momentumPhase: NSEvent.Phase
+    ) -> CGFloat {
+        if phase == .mayBegin || phase == .began {
+            reset()
+        }
+
+        let distance = hypot(deltaX, deltaY)
+        let dt: TimeInterval
+        if let last = lastTimestamp {
+            let rawDt = timestamp - last
+            if rawDt <= 0 || rawDt > Self.idleResetGap {
+                if rawDt > Self.idleResetGap {
+                    smoothedVelocity = 0
+                }
+                dt = Self.nominalInitialDeltaTime
+            } else {
+                dt = min(max(rawDt, Self.minDeltaTime), Self.maxDeltaTime)
+            }
+        } else {
+            dt = Self.nominalInitialDeltaTime
+        }
+        lastTimestamp = timestamp
+
+        // Zero-delta phase transition ticks (`.began`/`.ended`/momentum handoff) must not pull
+        // the tracked velocity down to zero mid-flick.
+        if distance > 0 {
+            let instantVelocity = distance / CGFloat(dt)
+            if smoothedVelocity == 0 {
+                smoothedVelocity = instantVelocity
+            } else {
+                let tau = instantVelocity > smoothedVelocity
+                    ? Self.attackTimeConstant
+                    : Self.releaseTimeConstant
+                let alpha = CGFloat(1.0 - exp(-dt / tau))
+                smoothedVelocity += alpha * (instantVelocity - smoothedVelocity)
+            }
+        }
+
+        let result = smoothedVelocity
+        if momentumPhase == .ended || momentumPhase == .cancelled || phase == .cancelled {
+            reset()
+        }
+        return result
+    }
+}
+
+/// Pure 2D affine state for GPU-composited live zoom + simultaneous pan in `ReaderPDFView`
+/// coordinates: `visual(q) = initialAnchor + factor * (q - initialAnchor) + pan`.
+/// Keeps arbitrary cursor re-anchoring across consecutive pinches and simultaneous panning
+/// mathematically jump-free when finally committed back to PDFKit's `scaleFactor`.
+struct LiveZoomTransformState: Equatable {
+    var baseScale: CGFloat
+    var factor: CGFloat = 1.0
+    var initialAnchor: CGPoint
+    var pan: CGPoint = .zero
+
+    /// Visual location of `initialAnchor` in view coordinates after scaling and panning.
+    var targetAnchorInView: CGPoint {
+        CGPoint(x: initialAnchor.x + pan.x, y: initialAnchor.y + pan.y)
+    }
+
+    var effectiveScale: CGFloat {
+        baseScale * factor
+    }
+
+    /// Scales around an arbitrary view-space cursor `cursor` by `stepFactor`, clamping `factor`
+    /// to `[minFactor, maxFactor]` while keeping the point under `cursor` fixed on screen.
+    mutating func applyScaleStep(
+        _ stepFactor: CGFloat,
+        around cursor: CGPoint,
+        minFactor: CGFloat,
+        maxFactor: CGFloat
+    ) {
+        let clampedNewFactor = min(max(factor * stepFactor, minFactor), maxFactor)
+        guard factor > 0 else { return }
+        let actualStep = clampedNewFactor / factor
+        guard actualStep != 1.0 else { return }
+        pan = CGPoint(
+            x: actualStep * pan.x + (1 - actualStep) * (cursor.x - initialAnchor.x),
+            y: actualStep * pan.y + (1 - actualStep) * (cursor.y - initialAnchor.y)
+        )
+        factor = clampedNewFactor
+    }
+
+    /// Translates the live-zoomed layer in view coordinates (`+x` right, `+y` matches view Y axis).
+    mutating func applyPan(dx: CGFloat, dy: CGFloat) {
+        pan.x += dx
+        pan.y += dy
+    }
+
+    /// Safe GPU pan radius (in view points) before committing back to PDFKit so newly exposed
+    /// areas outside already-rasterized tiles don't flash blank margins.
+    func maxSafeGpuPanDistance() -> CGFloat {
+        if factor > 1.05 {
+            return min(220, max(100, (factor - 1.0) * 280))
+        }
+        return 72
+    }
+}
+
+/// PDFView subclass that intercepts trackpad scroll/magnify before PDFKit's internal
+/// `PDFScrollView` consumes them, adding velocity-based trackpad acceleration, zoomed-in scroll
+/// compensation, 120 fps GPU live zoom, Command+scroll zoom, and highlight context menus.
 final class ReaderPDFView: PDFView {
     /// How aggressive Cmd+scroll zoom is. 0.0025 → ~1.4x per 100 px of wheel travel.
     var commandScrollZoomSensitivity: CGFloat = 0.0025
@@ -94,16 +219,41 @@ final class ReaderPDFView: PDFView {
 
     // MARK: - GPU live zoom state (120 fps CoreAnimation transform during active pinch / ⌘+scroll)
     private var isLiveZoomActive = false
-    private var liveZoomBaseScale: CGFloat = 1.0
-    private var liveZoomFactor: CGFloat = 1.0
-    private var liveZoomAnchorInView: NSPoint = .zero
+    private var isPinchGestureActive = false
+    private var liveZoomState = LiveZoomTransformState(baseScale: 1.0, initialAnchor: .zero)
     private var liveZoomAnchorPage: PDFPage?
     private var liveZoomAnchorPagePoint: NSPoint?
     private var liveZoomCommitWorkItem: DispatchWorkItem?
+    /// Deferred commit delay after pinch / ⌘+scroll settles so consecutive pinches or quick
+    /// zoom→pan adjustments stay 100% on the 120 fps GPU layer without synchronous PDFKit relayout.
+    private let liveZoomCommitDelayMilliseconds: Int = 150
+    /// Extreme single-burst live-zoom bounds before rebasing tiles mid-gesture.
+    private let liveZoomMidGestureRebaseMax: CGFloat = 2.8
+    private let liveZoomMidGestureRebaseMin: CGFloat = 0.36
     /// Trackpad pinch responsiveness multiplier (> 1.0 makes a single spread/pinch feel snappy).
     var pinchZoomSensitivity: CGFloat = 1.45
     /// Cached scroll speed multiplier (synced from ReaderSettings to avoid 120 Hz Observation reads).
     var cachedScrollSpeed: CGFloat = 1.0
+    /// False while an overlay (e.g. multi-column overview grid) owns scroll & pinch events.
+    var isViewportInteractive: Bool = true {
+        didSet {
+            if !isViewportInteractive {
+                isPinchGestureActive = false
+                if isLiveZoomActive {
+                    commitLiveZoomIfNeeded()
+                }
+                isHandlingCustomScrollGesture = false
+                scrollVelocityTracker.reset()
+            }
+        }
+    }
+
+    /// Window-scoped monitor that intercepts `.scrollWheel` and `.magnify` before PDFKit's
+    /// internal `PDFScrollView` (and its `NSMagnificationGestureRecognizer`) swallows them.
+    /// Written on the main thread only; `nonisolated(unsafe)` so `deinit` can remove it cleanly.
+    private nonisolated(unsafe) var viewportEventMonitor: Any?
+    private var scrollVelocityTracker = ScrollVelocityTracker()
+    private var isHandlingCustomScrollGesture = false
 
     /// False until the view has a real size; PDFKit can't resolve a page-point destination
     /// against a degenerate viewport.
@@ -133,6 +283,71 @@ final class ReaderPDFView: PDFView {
         maxScaleFactor = commandScrollZoomMax
     }
 
+    deinit {
+        removeViewportEventMonitor()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeViewportEventMonitor()
+        guard window != nil else {
+            isPinchGestureActive = false
+            if isLiveZoomActive {
+                commitLiveZoomIfNeeded()
+            }
+            isHandlingCustomScrollGesture = false
+            scrollVelocityTracker.reset()
+            return
+        }
+        viewportEventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.scrollWheel, .magnify]
+        ) { [weak self] event in
+            guard let self else { return event }
+            return self.interceptViewportEvent(event)
+        }
+    }
+
+    private nonisolated func removeViewportEventMonitor() {
+        if let viewportEventMonitor {
+            NSEvent.removeMonitor(viewportEventMonitor)
+        }
+        viewportEventMonitor = nil
+    }
+
+    /// Intercepts scroll and pinch events targeted at this PDF viewport before `PDFScrollView`
+    /// consumes them in the responder chain (`PDFDocumentView -> NSClipView -> PDFScrollView`).
+    private func interceptViewportEvent(_ event: NSEvent) -> NSEvent? {
+        guard isViewportInteractive,
+              !isHiddenOrHasHiddenAncestor,
+              document != nil,
+              let window,
+              event.window === window,
+              window.attachedSheet == nil else {
+            return event
+        }
+
+        // Always finish an in-flight live pinch gesture even if the pointer drifts slightly.
+        if event.type == .magnify, isPinchGestureActive {
+            handleMagnifyEvent(event)
+            return nil
+        }
+
+        guard let hit = window.contentView?.superview?.hitTest(event.locationInWindow),
+              hit.isDescendant(of: self) else {
+            return event
+        }
+
+        switch event.type {
+        case .magnify:
+            handleMagnifyEvent(event)
+            return nil
+        case .scrollWheel:
+            return handleScrollWheelEvent(event) ? nil : event
+        default:
+            return event
+        }
+    }
+
     func clearTextSelection() {
         setCurrentSelection(nil, animate: false)
     }
@@ -152,17 +367,31 @@ final class ReaderPDFView: PDFView {
     }
 
     override func magnify(with event: NSEvent) {
+        handleMagnifyEvent(event)
+    }
+
+    private func handleMagnifyEvent(_ event: NSEvent) {
         clearHighlightHover()
         userInteractionHandler?()
 
+        // Any active pinch immediately supersedes a prior scroll gesture/momentum.
+        isHandlingCustomScrollGesture = false
+        scrollVelocityTracker.reset()
+
         if event.phase == .began || (!isLiveZoomActive && gestureStartScale == nil) {
-            gestureStartScale = scaleFactor
+            gestureStartScale = isLiveZoomActive ? liveZoomState.effectiveScale : scaleFactor
             gestureStartAutoScales = autoScales
         }
 
-        // Fast GPU-composited live pinch: scale `documentView.layer` via CATransform3D at 120 fps
-        // without triggering synchronous PDFKit relayout or tile invalidation on every tick, then
-        // commit `scaleFactor` cleanly once when the gesture settles.
+        if event.phase == .began || event.phase == .changed {
+            isPinchGestureActive = true
+            liveZoomCommitWorkItem?.cancel()
+            liveZoomCommitWorkItem = nil
+        }
+
+        // Fast GPU-composited live pinch: scale & pan `documentView.layer` via CATransform3D at
+        // 120 fps without synchronous PDFKit relayout on every tick, then defer committing
+        // `scaleFactor` until the pinch/pan burst settles.
         let cursorInView = convert(event.locationInWindow, from: nil)
         let stepFactor = exp(event.magnification * pinchZoomSensitivity)
 
@@ -170,27 +399,35 @@ final class ReaderPDFView: PDFView {
             if !isLiveZoomActive {
                 beginLiveZoom(anchorInView: cursorInView)
             }
-            let minFactor = commandScrollZoomMin / max(liveZoomBaseScale, 0.01)
-            let maxFactor = commandScrollZoomMax / max(liveZoomBaseScale, 0.01)
-            liveZoomFactor = min(max(liveZoomFactor * stepFactor, minFactor), maxFactor)
-            let effectiveScale = liveZoomBaseScale * liveZoomFactor
+            let minFactor = commandScrollZoomMin / max(liveZoomState.baseScale, 0.01)
+            let maxFactor = commandScrollZoomMax / max(liveZoomState.baseScale, 0.01)
+            liveZoomState.applyScaleStep(
+                stepFactor,
+                around: cursorInView,
+                minFactor: minFactor,
+                maxFactor: maxFactor
+            )
+            let effectiveScale = liveZoomState.effectiveScale
 
             if event.magnification < 0, shouldEnterOverview(forScale: effectiveScale) {
                 let trigger = OverviewZoomTrigger(
                     viewportWidth: bounds.width,
                     targetScale: effectiveScale,
-                    preGestureScale: gestureStartScale ?? liveZoomBaseScale,
+                    preGestureScale: gestureStartScale ?? liveZoomState.baseScale,
                     preGestureAutoScales: gestureStartAutoScales
                 )
+                isPinchGestureActive = false
                 cancelLiveZoomWithoutCommit()
                 gestureStartScale = nil
                 zoomOutIntoOverviewHandler?(trigger)
                 return
             }
 
-            if applyLiveZoomTransform(factor: liveZoomFactor, anchorInView: cursorInView) {
-                // Rebase mid-gesture if zooming very far in/out so bitmap stays sharp.
-                if liveZoomFactor >= 2.2 || liveZoomFactor <= 0.48 {
+            if applyCurrentLiveZoomTransform() {
+                // Only rebase mid-gesture on very large single-burst zooms so normal 1×→2.5×
+                // diagram zooms stay completely hitch-free until fingers settle.
+                if liveZoomState.factor >= liveZoomMidGestureRebaseMax
+                    || liveZoomState.factor <= liveZoomMidGestureRebaseMin {
                     commitLiveZoomIfNeeded()
                     beginLiveZoom(anchorInView: cursorInView)
                 }
@@ -202,12 +439,18 @@ final class ReaderPDFView: PDFView {
         }
 
         if event.phase == .ended || event.phase == .cancelled {
-            commitLiveZoomIfNeeded()
+            isPinchGestureActive = false
             gestureStartScale = nil
+            if isLiveZoomActive {
+                // Defer the synchronous PDFKit `scaleFactor` commit briefly so a consecutive
+                // pinch or immediate fine pan stays on the 120 fps GPU layer without stalling.
+                scheduleLiveZoomCommit(delayMilliseconds: liveZoomCommitDelayMilliseconds)
+            }
         }
     }
 
     override func smartMagnify(with event: NSEvent) {
+        isPinchGestureActive = false
         commitLiveZoomIfNeeded()
         clearHighlightHover()
         userInteractionHandler?()
@@ -215,21 +458,90 @@ final class ReaderPDFView: PDFView {
     }
 
     override func keyDown(with event: NSEvent) {
+        isPinchGestureActive = false
         commitLiveZoomIfNeeded()
         userInteractionHandler?()
         super.keyDown(with: event)
     }
 
     override func scrollWheel(with event: NSEvent) {
+        if !handleScrollWheelEvent(event) {
+            super.scrollWheel(with: event)
+        }
+    }
+
+    /// Handles scroll-wheel and trackpad scroll events. Returns `true` when this view consumed
+    /// the event (so the local event monitor drops it before `PDFScrollView` sees it), or `false`
+    /// to let `PDFScrollView` run its native path untouched.
+    @discardableResult
+    func handleScrollWheelEvent(_ event: NSEvent) -> Bool {
         clearHighlightHover()
         userInteractionHandler?()
+
         // Command + scroll → zoom around the cursor.
         if event.modifierFlags.contains(.command) {
+            isHandlingCustomScrollGesture = false
+            scrollVelocityTracker.reset()
             applyCommandScrollZoom(event)
-            return
+            return true
         }
 
+        let hasDelta = event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0
+        var preSampledVelocity: CGFloat?
+
         if isLiveZoomActive {
+            // 1. Never abort/commit live zoom on zero-delta transition events (`.mayBegin`,
+            //    `.began`, `.ended`, `.cancelled`) that macOS emits constantly around pinches.
+            if !hasDelta {
+                return true
+            }
+
+            // 2. While two fingers are actively pinching: swallow stale momentum ticks from a
+            //    prior flick, and fold simultaneous two-finger pan directly into the GPU layer.
+            if isPinchGestureActive {
+                if event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty {
+                    let panDx = event.scrollingDeltaX
+                    let panDy = (isFlipped ? 1 : -1) * event.scrollingDeltaY
+                    liveZoomState.applyPan(dx: panDx, dy: panDy)
+                    _ = applyCurrentLiveZoomTransform()
+                }
+                return true
+            }
+
+            // 3. During the brief post-pinch deferred-commit window: absorb small adjustments
+            //    into 120 fps GPU pan (just like Safari); only commit once when the user launches
+            //    a fast flick or pans past the safe already-rasterized margin.
+            if event.hasPreciseScrollingDeltas {
+                let velocity = scrollVelocityTracker.sample(
+                    deltaX: event.scrollingDeltaX,
+                    deltaY: event.scrollingDeltaY,
+                    timestamp: event.timestamp,
+                    phase: event.phase,
+                    momentumPhase: event.momentumPhase
+                )
+                preSampledVelocity = velocity
+
+                let dampedX = Self.dampedHorizontalDelta(
+                    deltaX: event.scrollingDeltaX,
+                    deltaY: event.scrollingDeltaY
+                )
+                let panDx = dampedX
+                let panDy = (isFlipped ? 1 : -1) * event.scrollingDeltaY
+                let nextPanX = liveZoomState.pan.x + panDx
+                let nextPanY = liveZoomState.pan.y + panDy
+                let safeMargin = liveZoomState.maxSafeGpuPanDistance()
+
+                if velocity < 750 && hypot(nextPanX, nextPanY) <= safeMargin {
+                    liveZoomState.applyPan(dx: panDx, dy: panDy)
+                    if applyCurrentLiveZoomTransform() {
+                        scheduleLiveZoomCommit(delayMilliseconds: liveZoomCommitDelayMilliseconds)
+                        return true
+                    }
+                }
+            }
+
+            // Fast flick or pan beyond safe GPU tile margin → commit exact visual position once
+            // and immediately continue scrolling in the same frame so zero input is lost.
             commitLiveZoomIfNeeded()
         }
 
@@ -237,27 +549,76 @@ final class ReaderPDFView: PDFView {
         // 1. When zoomed in (magnification > 1.05), NSScrollView divides `scrollingDelta` by
         //    `magnification`, making vertical reading pace feel 2×–4× slower across the page.
         //    Compensating with `documentScrollDelta` keeps reading pace consistent after zooming.
-        // 2. When the user increases `scrollSpeed` (> 1.0×), apply that multiplier cleanly in
-        //    the same document-coordinate formula.
+        // 2. When the user increases `scrollSpeed` (> 1.0×), apply a velocity-based acceleration
+        //    curve: slow reading stays near 1× for precision, fast flicks smoothly ramp up to the
+        //    configured ceiling.
         // 3. Classic notched mouse wheels (`!hasPreciseScrollingDeltas`) stay on PDFKit's native
         //    path so line/page snapping keeps working.
-        let multiplier = cachedScrollSpeed
-        if event.hasPreciseScrollingDeltas,
-           let scrollView = documentScrollView,
-           multiplier > 1.0 || scrollView.magnification > 1.05 {
-            scrollClipView(event, in: scrollView, multiplier: multiplier)
-            return
+        guard event.hasPreciseScrollingDeltas,
+              let scrollView = documentScrollView else {
+            isHandlingCustomScrollGesture = false
+            scrollVelocityTracker.reset()
+            return false
         }
-        super.scrollWheel(with: event)
+
+        let maxSpeed = cachedScrollSpeed
+        let wantsCustomScroll = maxSpeed > 1.0 || scrollView.magnification > 1.05
+
+        // Keep an entire trackpad gesture (including `.began`/`.ended`/momentum tail) on a single
+        // path so `PDFScrollView` never receives half a live-scroll lifecycle.
+        let isGestureStart = event.phase == .mayBegin || event.phase == .began
+        let isPhaseLess = event.phase.isEmpty && event.momentumPhase.isEmpty
+        let isGestureEnd = event.momentumPhase == .ended
+            || event.momentumPhase == .cancelled
+            || event.phase == .cancelled
+
+        if isGestureStart || isPhaseLess {
+            isHandlingCustomScrollGesture = wantsCustomScroll
+        } else if !isHandlingCustomScrollGesture && wantsCustomScroll {
+            // Also pick up seamlessly if we just handed off from GPU live-zoom mid-scroll.
+            if !event.momentumPhase.isEmpty || preSampledVelocity != nil {
+                isHandlingCustomScrollGesture = true
+            }
+        }
+
+        guard isHandlingCustomScrollGesture else {
+            scrollVelocityTracker.reset()
+            return false
+        }
+
+        let velocity = preSampledVelocity ?? scrollVelocityTracker.sample(
+            deltaX: event.scrollingDeltaX,
+            deltaY: event.scrollingDeltaY,
+            timestamp: event.timestamp,
+            phase: event.phase,
+            momentumPhase: event.momentumPhase
+        )
+        let effectiveSpeed = Self.effectiveScrollMultiplier(
+            maxSpeed: maxSpeed,
+            velocityPointsPerSecond: velocity
+        )
+
+        if hasDelta {
+            scrollClipView(event, in: scrollView, multiplier: effectiveSpeed)
+        }
+
+        if isGestureEnd || isPhaseLess {
+            isHandlingCustomScrollGesture = false
+        }
+        return true
     }
 
-    /// Scroll the internal clip view directly with zoom-compensated trackpad deltas.
-    /// System momentum events keep streaming into `scrollWheel(with:)`, preserving native macOS
-    /// inertial deceleration while keeping zoomed-in vertical reading pace brisk.
+    /// Scroll the internal clip view directly with zoom-compensated, velocity-scaled trackpad
+    /// deltas. System momentum events keep streaming through the monitor, preserving native macOS
+    /// inertial deceleration while keeping zoomed-in reading pace brisk and fast flicks snappy.
     private func scrollClipView(_ event: NSEvent, in scrollView: NSScrollView, multiplier: CGFloat) {
         let clip = scrollView.contentView
-        let delta = Self.documentScrollDelta(
+        let dampedX = Self.dampedHorizontalDelta(
             deltaX: event.scrollingDeltaX,
+            deltaY: event.scrollingDeltaY
+        )
+        let delta = Self.documentScrollDelta(
+            deltaX: dampedX,
             deltaY: event.scrollingDeltaY,
             magnification: scrollView.magnification,
             scrollSpeed: multiplier,
@@ -272,6 +633,34 @@ final class ReaderPDFView: PDFView {
         ).origin
         clip.scroll(to: constrained)
         scrollView.reflectScrolledClipView(clip)
+    }
+
+    /// Velocity-based trackpad acceleration curve.
+    /// Slow reading (≤ 180 pt/s) stays at 1.0× for precision; fast flicks (≥ 1250 pt/s) smoothly
+    /// ramp up to `maxSpeed` via a C¹ smoothstep curve so fast swipes cover multiple pages while
+    /// momentum settles gently back to 1.0× as it slows down.
+    nonisolated static func effectiveScrollMultiplier(
+        maxSpeed: CGFloat,
+        velocityPointsPerSecond: CGFloat
+    ) -> CGFloat {
+        let ceiling = max(maxSpeed, 1.0)
+        guard ceiling > 1.0 else { return 1.0 }
+        let slowThreshold: CGFloat = 180
+        let fastThreshold: CGFloat = 1250
+        let t = min(max((velocityPointsPerSecond - slowThreshold) / (fastThreshold - slowThreshold), 0), 1)
+        let smooth = t * t * (3 - 2 * t)
+        return 1.0 + (ceiling - 1.0) * smooth
+    }
+
+    /// Suppresses tiny accidental horizontal drift during a dominant vertical scroll so bypassing
+    /// `NSScrollView` does not introduce sideways wobble when flicking vertically while zoomed in.
+    nonisolated static func dampedHorizontalDelta(deltaX: CGFloat, deltaY: CGFloat) -> CGFloat {
+        let absX = abs(deltaX)
+        let absY = abs(deltaY)
+        if absY > absX * 2.5 && absX < 4.0 {
+            return 0
+        }
+        return deltaX
     }
 
     /// Pure scroll-delta conversion into `NSClipView.bounds` (PDF document) coordinates.
@@ -518,11 +907,11 @@ final class ReaderPDFView: PDFView {
         let now = ContinuousClock.now
         if let last = lastCommandZoomAt {
             if now - last > .milliseconds(500) {
-                gestureStartScale = isLiveZoomActive ? (liveZoomBaseScale * liveZoomFactor) : scaleFactor
+                gestureStartScale = isLiveZoomActive ? liveZoomState.effectiveScale : scaleFactor
                 gestureStartAutoScales = autoScales
             }
         } else {
-            gestureStartScale = isLiveZoomActive ? (liveZoomBaseScale * liveZoomFactor) : scaleFactor
+            gestureStartScale = isLiveZoomActive ? liveZoomState.effectiveScale : scaleFactor
             gestureStartAutoScales = autoScales
         }
         lastCommandZoomAt = now
@@ -533,16 +922,21 @@ final class ReaderPDFView: PDFView {
         if !isLiveZoomActive {
             beginLiveZoom(anchorInView: cursorView)
         }
-        let minFactor = commandScrollZoomMin / max(liveZoomBaseScale, 0.01)
-        let maxFactor = commandScrollZoomMax / max(liveZoomBaseScale, 0.01)
-        liveZoomFactor = min(max(liveZoomFactor * stepFactor, minFactor), maxFactor)
-        let target = liveZoomBaseScale * liveZoomFactor
+        let minFactor = commandScrollZoomMin / max(liveZoomState.baseScale, 0.01)
+        let maxFactor = commandScrollZoomMax / max(liveZoomState.baseScale, 0.01)
+        liveZoomState.applyScaleStep(
+            stepFactor,
+            around: cursorView,
+            minFactor: minFactor,
+            maxFactor: maxFactor
+        )
+        let target = liveZoomState.effectiveScale
 
         if delta < 0, shouldEnterOverview(forScale: target) {
             let trigger = OverviewZoomTrigger(
                 viewportWidth: bounds.width,
                 targetScale: target,
-                preGestureScale: gestureStartScale ?? liveZoomBaseScale,
+                preGestureScale: gestureStartScale ?? liveZoomState.baseScale,
                 preGestureAutoScales: gestureStartAutoScales
             )
             cancelLiveZoomWithoutCommit()
@@ -552,11 +946,12 @@ final class ReaderPDFView: PDFView {
             return
         }
 
-        if applyLiveZoomTransform(factor: liveZoomFactor, anchorInView: cursorView) {
-            if liveZoomFactor >= 2.2 || liveZoomFactor <= 0.48 {
+        if applyCurrentLiveZoomTransform() {
+            if liveZoomState.factor >= liveZoomMidGestureRebaseMax
+                || liveZoomState.factor <= liveZoomMidGestureRebaseMin {
                 commitLiveZoomIfNeeded()
             } else {
-                scheduleLiveZoomCommit(delayMilliseconds: 90)
+                scheduleLiveZoomCommit(delayMilliseconds: liveZoomCommitDelayMilliseconds)
             }
         } else {
             isLiveZoomActive = false
@@ -570,25 +965,24 @@ final class ReaderPDFView: PDFView {
         liveZoomCommitWorkItem?.cancel()
         liveZoomCommitWorkItem = nil
         isLiveZoomActive = true
-        liveZoomBaseScale = scaleFactor
-        liveZoomFactor = 1.0
-        liveZoomAnchorInView = anchorInView
+        liveZoomState = LiveZoomTransformState(baseScale: scaleFactor, initialAnchor: anchorInView)
         liveZoomAnchorPage = page(for: anchorInView, nearest: true)
         liveZoomAnchorPagePoint = liveZoomAnchorPage.map { convert(anchorInView, to: $0) }
     }
 
     @discardableResult
-    private func applyLiveZoomTransform(factor: CGFloat, anchorInView: NSPoint) -> Bool {
+    private func applyCurrentLiveZoomTransform() -> Bool {
         guard let scrollView = documentScrollView,
               let docView = scrollView.documentView,
               let layer = docView.layer else {
             return false
         }
-        liveZoomAnchorInView = anchorInView
-        let anchorInDoc = docView.convert(anchorInView, from: self)
+        let anchorInDoc = docView.convert(liveZoomState.initialAnchor, from: self)
+        let targetInDoc = docView.convert(liveZoomState.targetAnchorInView, from: self)
         let transform = Self.layerZoomTransform(
-            scale: factor,
+            scale: liveZoomState.factor,
             anchorInViewBounds: anchorInDoc,
+            targetInViewBounds: targetInDoc,
             viewBounds: docView.bounds,
             viewIsFlipped: docView.isFlipped,
             layerBounds: layer.bounds,
@@ -616,13 +1010,14 @@ final class ReaderPDFView: PDFView {
         liveZoomCommitWorkItem = nil
         guard isLiveZoomActive else { return }
 
-        let finalScale = max(commandScrollZoomMin, min(commandScrollZoomMax, liveZoomBaseScale * liveZoomFactor))
-        let anchorView = liveZoomAnchorInView
+        let state = liveZoomState
+        let finalScale = max(commandScrollZoomMin, min(commandScrollZoomMax, state.effectiveScale))
+        let targetAnchorView = state.targetAnchorInView
         let anchorPage = liveZoomAnchorPage
         let anchorPagePoint = liveZoomAnchorPagePoint
 
         isLiveZoomActive = false
-        liveZoomFactor = 1.0
+        liveZoomState = LiveZoomTransformState(baseScale: finalScale, initialAnchor: .zero)
         liveZoomAnchorPage = nil
         liveZoomAnchorPagePoint = nil
 
@@ -634,8 +1029,11 @@ final class ReaderPDFView: PDFView {
             docLayer.transform = CATransform3DIdentity
         }
 
-        autoScales = false
-        scaleFactor = finalScale
+        // Skip full PDFKit document relayout if the user zoomed back to the exact starting scale.
+        if abs(state.factor - 1.0) >= 0.002 {
+            autoScales = false
+            scaleFactor = finalScale
+        }
 
         if let page = anchorPage, let pagePoint = anchorPagePoint, let scrollView = documentScrollView {
             let newCursorView = convert(pagePoint, from: page)
@@ -643,10 +1041,10 @@ final class ReaderPDFView: PDFView {
             // Convert both points into `clip.bounds` coordinates so `scrollView.magnification`
             // and coordinate flipping are accounted for exactly.
             let newInClip = clip.convert(newCursorView, from: self)
-            let anchorInClip = clip.convert(anchorView, from: self)
+            let targetInClip = clip.convert(targetAnchorView, from: self)
             var origin = clip.bounds.origin
-            origin.x += newInClip.x - anchorInClip.x
-            origin.y += newInClip.y - anchorInClip.y
+            origin.x += newInClip.x - targetInClip.x
+            origin.y += newInClip.y - targetInClip.y
             let constrained = clip.constrainBoundsRect(
                 NSRect(origin: origin, size: clip.bounds.size)
             ).origin
@@ -659,7 +1057,8 @@ final class ReaderPDFView: PDFView {
         liveZoomCommitWorkItem?.cancel()
         liveZoomCommitWorkItem = nil
         isLiveZoomActive = false
-        liveZoomFactor = 1.0
+        isPinchGestureActive = false
+        liveZoomState = LiveZoomTransformState(baseScale: scaleFactor, initialAnchor: .zero)
         liveZoomAnchorPage = nil
         liveZoomAnchorPagePoint = nil
         if let docLayer = documentScrollView?.documentView?.layer {
@@ -696,30 +1095,34 @@ final class ReaderPDFView: PDFView {
         }
     }
 
-    /// Pure 2D scale transform around an arbitrary view-space point in a CALayer's coordinate
-    /// space. Exposed as `static` so unit tests can verify exact fixed-point invariance.
+    /// Pure 2D scale + optional pan transform in a layer-backed `NSView`'s coordinate space:
+    /// maps `anchorInViewBounds` to `targetInViewBounds` (defaults to fixed-point scaling when
+    /// nil) while scaling around it by `scale`. AppKit layer-backed views align `layer.bounds`
+    /// and sublayer frames directly with `view.bounds` regardless of `view.isFlipped` vs
+    /// `layer.isGeometryFlipped` (flipping is handled above the backing layer), so coordinates
+    /// must NOT be Y-inverted by `viewBounds.maxY - y`.
     nonisolated static func layerZoomTransform(
         scale: CGFloat,
         anchorInViewBounds: NSPoint,
+        targetInViewBounds: NSPoint? = nil,
         viewBounds: CGRect,
         viewIsFlipped: Bool,
         layerBounds: CGRect,
         layerAnchorPoint: CGPoint,
         layerIsGeometryFlipped: Bool
     ) -> CATransform3D {
-        let layerPointX = anchorInViewBounds.x
-        let layerPointY = (viewIsFlipped == layerIsGeometryFlipped)
-            ? anchorInViewBounds.y
-            : (viewBounds.minY + viewBounds.maxY - anchorInViewBounds.y)
+        let target = targetInViewBounds ?? anchorInViewBounds
         let anchorX = layerBounds.origin.x + layerBounds.width * layerAnchorPoint.x
         let anchorY = layerBounds.origin.y + layerBounds.height * layerAnchorPoint.y
-        let dx = layerPointX - anchorX
-        let dy = layerPointY - anchorY
+        let srcDx = anchorInViewBounds.x - anchorX
+        let srcDy = anchorInViewBounds.y - anchorY
+        let dstDx = target.x - anchorX
+        let dstDy = target.y - anchorY
 
         var t = CATransform3DIdentity
-        t = CATransform3DTranslate(t, dx, dy, 0)
+        t = CATransform3DTranslate(t, dstDx, dstDy, 0)
         t = CATransform3DScale(t, scale, scale, 1)
-        t = CATransform3DTranslate(t, -dx, -dy, 0)
+        t = CATransform3DTranslate(t, -srcDx, -srcDy, 0)
         return t
     }
 

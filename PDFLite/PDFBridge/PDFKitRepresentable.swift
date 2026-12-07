@@ -91,6 +91,11 @@ struct PDFKitRepresentable: NSViewRepresentable {
             view.cachedScrollSpeed = scrollSpeed
         }
 
+        let isInteractive = !session.isOverviewGridActive
+        if view.isViewportInteractive != isInteractive {
+            view.isViewportInteractive = isInteractive
+        }
+
         session.restoreBridgeIfNeeded(in: view)
 
         // Search highlights — driven by SearchService state. updateNSView runs on every observed
@@ -278,9 +283,12 @@ struct PDFKitRepresentable: NSViewRepresentable {
             let moved = abs(dx) + abs(dy)
             guard moved > 0.5 else { return }
 
-            // Track direction continuously so DidEndLiveScroll can prefetch the right side.
+            // Track direction continuously and push to session so idle warmup still knows the
+            // real direction when custom trackpad scrolling bypasses `didEndLiveScroll`.
             if abs(dy) >= abs(dx) {
-                lastScrollDirection = dy >= 0 ? .forward : .backward
+                let isForward = clipView.isFlipped ? (dy >= 0) : (dy <= 0)
+                lastScrollDirection = isForward ? .forward : .backward
+                session?.noteScrollDirection(lastScrollDirection)
             }
 
             session?.handleScrollActivity()

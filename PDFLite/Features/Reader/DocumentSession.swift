@@ -1827,7 +1827,9 @@ final class DocumentSession {
         let direction: PDFPageWarmupDirection = index > currentPageIndex ? .forward : .backward
         currentPageIndex = index
         lastWarmupDirection = direction
-        if isSidebarVisible && sidebarTab == .outline {
+        // Defer outline sidebar highlight diffing until scroll settles (handleScrollIdle already
+        // refreshes it), avoiding SwiftUI sidebar rebuilds on every page crossing during fast flicks.
+        if !isScrollActive && isSidebarVisible && sidebarTab == .outline {
             updateActiveOutlineItem()
         }
         // A reference preview is anchored to a fixed screen point; once the page underneath it

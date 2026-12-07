@@ -197,7 +197,7 @@ private struct ReadingSettingsView: View {
             } header: {
                 Text("滚动")
             } footer: {
-                Text("触摸板滚动速度。1× 为系统默认，调高可让一次滑动翻得更远。仅作用于触摸板 / 妙控板，传统滚轮不受影响。")
+                Text("触摸板快滑加速上限。1× 为系统默认；调高后慢滑仍保持精细，快速甩动时按手速最高放大到所选倍率。仅作用于触摸板 / 妙控板，传统滚轮不受影响。")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)

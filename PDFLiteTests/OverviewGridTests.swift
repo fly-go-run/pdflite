@@ -238,8 +238,9 @@ final class OverviewGridTests: XCTestCase {
     }
 
     func testLayerZoomTransformKeepsCursorAnchorStationary() {
-        // Verify that scaling around an arbitrary point keeps that exact point invariant
-        // in both matching and opposite flip conventions.
+        // AppKit layer-backed views align `layer.bounds` and sublayer frames directly with
+        // `view.bounds` (never Y-inverting by `viewBounds.height - y`). Scaling around an
+        // arbitrary point on a tall multi-page document must keep that exact point invariant.
         let viewBounds = CGRect(x: 0, y: 0, width: 1000, height: 8000)
         let anchorInView = NSPoint(x: 340, y: 2650)
         let scale: CGFloat = 2.5
@@ -254,15 +255,14 @@ final class OverviewGridTests: XCTestCase {
                 layerAnchorPoint: CGPoint(x: 0, y: 0),
                 layerIsGeometryFlipped: layerFlipped
             )
-            let expectedY = (viewFlipped == layerFlipped) ? anchorInView.y : (viewBounds.height - anchorInView.y)
             // Apply row-vector CoreAnimation transform [x, y, 0, 1] * M:
-            let mappedX = anchorInView.x * transform.m11 + expectedY * transform.m21 + transform.m41
-            let mappedY = anchorInView.x * transform.m12 + expectedY * transform.m22 + transform.m42
+            let mappedX = anchorInView.x * transform.m11 + anchorInView.y * transform.m21 + transform.m41
+            let mappedY = anchorInView.x * transform.m12 + anchorInView.y * transform.m22 + transform.m42
             XCTAssertEqual(mappedX, anchorInView.x, accuracy: 0.001)
-            XCTAssertEqual(mappedY, expectedY, accuracy: 0.001)
+            XCTAssertEqual(mappedY, anchorInView.y, accuracy: 0.001)
 
             // A point 10pt to the right should move to 10 * scale = 25pt to the right.
-            let neighborX = (anchorInView.x + 10) * transform.m11 + expectedY * transform.m21 + transform.m41
+            let neighborX = (anchorInView.x + 10) * transform.m11 + anchorInView.y * transform.m21 + transform.m41
             XCTAssertEqual(neighborX, anchorInView.x + 10 * scale, accuracy: 0.001)
         }
     }
@@ -288,5 +288,164 @@ final class OverviewGridTests: XCTestCase {
         )
         XCTAssertGreaterThan(horiz2x.x, 50)
         XCTAssertLessThan(horiz2x.x, 100)
+    }
+
+    func testVelocityBasedScrollMultiplierKeepsSlowPreciseAndAcceleratesFastFlicks() {
+        // At 1× setting, multiplier stays 1× regardless of flick speed.
+        XCTAssertEqual(ReaderPDFView.effectiveScrollMultiplier(maxSpeed: 1.0, velocityPointsPerSecond: 100), 1.0, accuracy: 0.001)
+        XCTAssertEqual(ReaderPDFView.effectiveScrollMultiplier(maxSpeed: 1.0, velocityPointsPerSecond: 3000), 1.0, accuracy: 0.001)
+
+        // At 3× setting: slow careful reading stays at 1×, medium ramps smoothly, fast hits 3×.
+        let slow = ReaderPDFView.effectiveScrollMultiplier(maxSpeed: 3.0, velocityPointsPerSecond: 150)
+        let gentle = ReaderPDFView.effectiveScrollMultiplier(maxSpeed: 3.0, velocityPointsPerSecond: 500)
+        let medium = ReaderPDFView.effectiveScrollMultiplier(maxSpeed: 3.0, velocityPointsPerSecond: 900)
+        let fast = ReaderPDFView.effectiveScrollMultiplier(maxSpeed: 3.0, velocityPointsPerSecond: 1600)
+        let extreme = ReaderPDFView.effectiveScrollMultiplier(maxSpeed: 3.0, velocityPointsPerSecond: 4000)
+
+        XCTAssertEqual(slow, 1.0, accuracy: 0.001)
+        XCTAssertGreaterThan(gentle, 1.0)
+        XCTAssertLessThan(gentle, medium)
+        XCTAssertLessThan(medium, fast)
+        XCTAssertEqual(fast, 3.0, accuracy: 0.001)
+        XCTAssertEqual(extreme, 3.0, accuracy: 0.001, "Multiplier must cap at configured maxSpeed")
+    }
+
+    func testScrollVelocityTrackerIsRefreshRateInvariantAndPreservesMomentumHandoff() {
+        var tracker60 = ScrollVelocityTracker()
+        var tracker120 = ScrollVelocityTracker()
+
+        // Both simulate an identical 2000 pt/s flick after a slow start over the same elapsed time.
+        _ = tracker60.sample(deltaX: 0, deltaY: -2, timestamp: 10.0, phase: .began, momentumPhase: [])
+        _ = tracker120.sample(deltaX: 0, deltaY: -2, timestamp: 10.0, phase: .began, momentumPhase: [])
+
+        var v60: CGFloat = 0
+        for step in 1...4 {
+            let t = 10.0 + Double(step) * (1.0 / 60.0)
+            v60 = tracker60.sample(deltaX: 0, deltaY: -2000.0 / 60.0, timestamp: t, phase: .changed, momentumPhase: [])
+        }
+        var v120: CGFloat = 0
+        for step in 1...8 {
+            let t = 10.0 + Double(step) * (1.0 / 120.0)
+            v120 = tracker120.sample(deltaX: 0, deltaY: -2000.0 / 120.0, timestamp: t, phase: .changed, momentumPhase: [])
+        }
+
+        XCTAssertGreaterThan(v60, 1500)
+        XCTAssertEqual(v60, v120, accuracy: 80, "60 Hz and 120 Hz must track the same physical speed")
+
+        // Finger-lift zero-delta `.ended` tick must not erase velocity right before momentum begins.
+        let atLift = tracker120.sample(deltaX: 0, deltaY: 0, timestamp: 10.0 + 9.0 / 120.0, phase: .ended, momentumPhase: [])
+        XCTAssertEqual(atLift, v120, accuracy: 0.01)
+
+        // Momentum end resets state cleanly.
+        _ = tracker120.sample(deltaX: 0, deltaY: 0, timestamp: 10.0 + 10.0 / 120.0, phase: [], momentumPhase: .ended)
+        XCTAssertEqual(tracker120.smoothedVelocity, 0, accuracy: 0.001)
+    }
+
+    func testPredominantAxisDampingSuppressesVerticalFlickWobble() {
+        XCTAssertEqual(ReaderPDFView.dampedHorizontalDelta(deltaX: 1.5, deltaY: -20), 0, accuracy: 0.001)
+        XCTAssertEqual(ReaderPDFView.dampedHorizontalDelta(deltaX: -10, deltaY: -12), -10, accuracy: 0.001)
+        XCTAssertEqual(ReaderPDFView.dampedHorizontalDelta(deltaX: -6, deltaY: -2), -6, accuracy: 0.001)
+    }
+
+    func testScrollInterceptionPassesThroughAtNative1xAndConsumesAtBoostedSpeed() throws {
+        let doc = PDFDocument()
+        for i in 0..<6 {
+            doc.insert(PDFPage(), at: i)
+        }
+        let view = ReaderPDFView(frame: CGRect(x: 0, y: 0, width: 600, height: 800))
+        let window = NSWindow(
+            contentRect: view.frame,
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        view.document = doc
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+
+        let cgEvent = try XCTUnwrap(
+            CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -40, wheel2: 0, wheel3: 0)
+        )
+        cgEvent.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        let nsEvent = try XCTUnwrap(NSEvent(cgEvent: cgEvent))
+
+        view.cachedScrollSpeed = 1.0
+        XCTAssertFalse(view.handleScrollWheelEvent(nsEvent), "Native 1× unzoomed scroll must pass through to PDFScrollView")
+
+        let scrollView = try XCTUnwrap(view.scrollViewForObservation)
+        let originBefore = scrollView.contentView.bounds.origin.y
+        view.cachedScrollSpeed = 3.0
+        XCTAssertTrue(view.handleScrollWheelEvent(nsEvent), "Boosted 3× precise scroll must be intercepted")
+        let originAfter = scrollView.contentView.bounds.origin.y
+        XCTAssertGreaterThan(originAfter - originBefore, 60, "Fast 3× scroll must advance well beyond 1× 40pt delta")
+    }
+
+    func testLiveZoomTransformStatePreservesArbitraryCursorAndPanInvariants() {
+        var state = LiveZoomTransformState(baseScale: 1.0, initialAnchor: CGPoint(x: 200, y: 300))
+
+        // Helper mapping a pre-zoom view-space point `q` to its current visual position.
+        func visual(_ q: CGPoint, under s: LiveZoomTransformState) -> CGPoint {
+            CGPoint(
+                x: s.initialAnchor.x + s.factor * (q.x - s.initialAnchor.x) + s.pan.x,
+                y: s.initialAnchor.y + s.factor * (q.y - s.initialAnchor.y) + s.pan.y
+            )
+        }
+
+        // 1. Pinch 1.5× around initial anchor (200, 300) → anchor stays fixed.
+        state.applyScaleStep(1.5, around: CGPoint(x: 200, y: 300), minFactor: 0.25, maxFactor: 8.0)
+        XCTAssertEqual(state.factor, 1.5, accuracy: 0.0001)
+        XCTAssertEqual(state.pan.x, 0, accuracy: 0.0001)
+        XCTAssertEqual(state.pan.y, 0, accuracy: 0.0001)
+
+        // 2. Simultaneous pan by (+30, -45) → initial anchor visually moves to (230, 255).
+        state.applyPan(dx: 30, dy: -45)
+        XCTAssertEqual(state.targetAnchorInView.x, 230, accuracy: 0.0001)
+        XCTAssertEqual(state.targetAnchorInView.y, 255, accuracy: 0.0001)
+
+        // 3. Move cursor to a NEW point C = (420, 180) and pinch 1.4× again.
+        //    Whatever document point was visually under C before step 3 MUST stay at C after step 3.
+        let cursor = CGPoint(x: 420, y: 180)
+        let preZoomPointUnderCursor = CGPoint(
+            x: state.initialAnchor.x + (cursor.x - state.initialAnchor.x - state.pan.x) / state.factor,
+            y: state.initialAnchor.y + (cursor.y - state.initialAnchor.y - state.pan.y) / state.factor
+        )
+        state.applyScaleStep(1.4, around: cursor, minFactor: 0.25, maxFactor: 8.0)
+
+        let afterCursor = visual(preZoomPointUnderCursor, under: state)
+        XCTAssertEqual(afterCursor.x, cursor.x, accuracy: 0.001)
+        XCTAssertEqual(afterCursor.y, cursor.y, accuracy: 0.001)
+        XCTAssertEqual(state.factor, 2.1, accuracy: 0.0001)
+
+        // And `targetAnchorInView` still equals `visual(initialAnchor)`.
+        let anchorAfter = visual(state.initialAnchor, under: state)
+        XCTAssertEqual(state.targetAnchorInView.x, anchorAfter.x, accuracy: 0.001)
+        XCTAssertEqual(state.targetAnchorInView.y, anchorAfter.y, accuracy: 0.001)
+    }
+
+    func testLayerZoomTransformMapsAnchorToPannedTarget() {
+        let viewBounds = CGRect(x: 0, y: 0, width: 620, height: 4000)
+        let anchor = NSPoint(x: 180, y: 500)
+        let target = NSPoint(x: 215, y: 440)
+        let scale: CGFloat = 1.8
+
+        let t = ReaderPDFView.layerZoomTransform(
+            scale: scale,
+            anchorInViewBounds: anchor,
+            targetInViewBounds: target,
+            viewBounds: viewBounds,
+            viewIsFlipped: true,
+            layerBounds: viewBounds,
+            layerAnchorPoint: .zero,
+            layerIsGeometryFlipped: false
+        )
+
+        let mappedX = anchor.x * t.m11 + anchor.y * t.m21 + t.m41
+        let mappedY = anchor.x * t.m12 + anchor.y * t.m22 + t.m42
+        XCTAssertEqual(mappedX, target.x, accuracy: 0.001)
+        XCTAssertEqual(mappedY, target.y, accuracy: 0.001)
+
+        // Neighbor +10pt right of anchor maps to target.x + 10 * scale.
+        let neighborX = (anchor.x + 10) * t.m11 + anchor.y * t.m21 + t.m41
+        XCTAssertEqual(neighborX, target.x + 10 * scale, accuracy: 0.001)
     }
 }
