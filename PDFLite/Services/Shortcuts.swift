@@ -11,6 +11,7 @@ import SwiftUI
 
 extension KeyboardShortcuts.Name {
     static let toggleSidebar       = Self("toggleSidebar", default: .init(.b, modifiers: .command))
+    static let toggleOriginal      = Self("toggleOriginal", default: .init(.l, modifiers: [.command, .shift]))
     static let toggleInspector     = Self("toggleInspector", default: .init(.i, modifiers: [.command, .option]))
     static let zoomIn              = Self("zoomIn", default: .init(.equal, modifiers: .command))
     static let zoomOut             = Self("zoomOut", default: .init(.minus, modifiers: .command))
@@ -51,6 +52,7 @@ enum ShortcutCatalog {
     static let sections: [ShortcutSection] = [
         ShortcutSection(title: "视图", entries: [
             ShortcutEntry(name: .toggleSidebar, title: "侧栏"),
+            ShortcutEntry(name: .toggleOriginal, title: "切换原色与阅读主题"),
             ShortcutEntry(name: .toggleInspector, title: "翻译面板"),
             ShortcutEntry(name: .zoomIn, title: "放大"),
             ShortcutEntry(name: .zoomOut, title: "缩小"),

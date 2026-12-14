@@ -195,6 +195,23 @@ private struct ViewMenuItems: View {
         .pickerStyle(.inline)
         .disabled(session?.hasDocument != true)
 
+        Menu("阅读主题") {
+            let theme = session?.readerSettings.readingTheme ?? .original
+            Picker("页面配色", selection: Binding(
+                get: { theme },
+                set: { session?.readerSettings.readingTheme = $0 }
+            )) {
+                ForEach(ReadingTheme.allCases) { option in
+                    Text(option.label).tag(option)
+                }
+            }
+            .pickerStyle(.inline)
+            Divider()
+            Button("切换原色与阅读主题") { session?.readerSettings.toggleOriginal() }
+                .keyboardShortcut(shortcuts.value(for: .toggleOriginal))
+        }
+        .disabled(session?.hasDocument != true)
+
         Divider()
 
         Button(session?.isSidebarVisible == true ? "隐藏侧栏" : "显示侧栏") {

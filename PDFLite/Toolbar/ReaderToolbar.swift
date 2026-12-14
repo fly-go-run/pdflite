@@ -55,6 +55,9 @@ struct ReaderToolbar: ToolbarContent {
             .disabled(!session.hasDocument)
             .help("显示模式（缩小页面也可自动进入多栏总览）")
 
+            ReadingThemeButton(session: session)
+                .disabled(!session.hasDocument)
+
             Button {
                 session.highlightSelection()
             } label: {

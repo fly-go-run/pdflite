@@ -19,6 +19,12 @@
 
 Phase 5 书架已交付。第一版已基本闭环，后续以质量、性能、bug 修复为主。
 
+2026-12-14 阅读主题（Phase 6–8 后续，无新依赖或数据库变更）：
+
+1. 阅读工具栏和「显示 → 阅读主题」提供原色、暖纸、雾灰、夜墨。默认原色，三种非原色各自记忆 0–35% 的页面调暗幅度。⇧⌘L 切换原色与最近的阅读主题，可在快捷键设置中更改。按住看原色仅临时影响本窗口。
+2. ReaderSettings 通过 UserDefaults 持久化全局偏好。「设置 → 阅读」可选随应用外观切换，默认浅色用原色、深色用雾灰。自动模式下选色只更新当前外观的主题，关闭后恢复手动选择。
+3. PageColorFilter 在 PDFKit 完成缩放后的滚动视图上应用 Core Image 滤镜。直接过滤 documentView 或 NSClipView 在非整数缩放下会使文字模糊。多栏总览和缩略图复用同一配色，书架、图表浮窗和 PDF 数据保留原色。夜墨根据像素调整明暗和色彩，照片和扫描页也会变化。
+
 2026-12-07 体验闭环批次（已交付；366 项 XCTest，构建零警告，未引入依赖，未改数据库 schema）：
 
 1. 标注闭环：侧栏新增第 3 个 Tab「标注」（`Sidebar/AnnotationsSidebar.swift` + `Services/HighlightItem.swift`），按阅读顺序聚合跨页高亮，点击精确定位到首行坐标并入返回栈；底部提供一键「复制为 Markdown」（可选附译文）。`ReaderPDFView` 通过单视图 `NSTrackingArea` + 260ms 驻留防抖实现悬停高亮浮出绑定译文（`HighlightPreviewPanelController.swift`），读译文时 `translation_id` 优先并以清洗后 `source_text` 兜底查询缓存（兼容默认关闭自动翻译与“先翻译后高亮”）；右键高亮新增「在面板中查看译文 / 翻译此高亮」。

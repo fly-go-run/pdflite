@@ -193,7 +193,11 @@ final class DocumentSession {
     var translation = TranslationService()
 
     // MARK: - Settings
-    @ObservationIgnored let readerSettings = ReaderSettings.shared
+    @ObservationIgnored let readerSettings: ReaderSettings
+    var isPreviewingOriginal = false
+    var pageAppearance: PageAppearance {
+        isPreviewingOriginal ? .original : readerSettings.pageAppearance
+    }
 
     // MARK: - Selection & annotations
     private(set) var selection: SelectionSnapshot?
@@ -348,6 +352,7 @@ final class DocumentSession {
     init(documentRepository: DocumentRepository = .shared,
          annotationRepository: AnnotationRepository = .shared,
          translationRepository: TranslationRepository = .shared,
+         readerSettings: ReaderSettings = .shared,
          didOpenDocument: @escaping (URL) -> Void = { RecentFilesService.shared.add($0) },
          didFindMissingFile: @escaping (URL) -> Void = { RecentFilesService.shared.remove(url: $0) },
          fileHasher: @escaping @Sendable (URL) throws -> String = { try FileHash.sha256(of: $0) },
@@ -355,6 +360,7 @@ final class DocumentSession {
         self.documentRepository = documentRepository
         self.annotationRepository = annotationRepository
         self.translationRepository = translationRepository
+        self.readerSettings = readerSettings
         self.didOpenDocument = didOpenDocument
         self.didFindMissingFile = didFindMissingFile
         self.fileHasher = fileHasher
@@ -645,6 +651,7 @@ final class DocumentSession {
     }
 
     func closeDocument() {
+        isPreviewingOriginal = false
         openTask?.cancel()
         openTask = nil
         openGeneration += 1

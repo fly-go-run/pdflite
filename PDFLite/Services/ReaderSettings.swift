@@ -217,6 +217,7 @@ final class ReaderSettings {
     static let defaultInspectorWidth: Double = 340
 
     private enum Key {
+        static let themes = "pdflite.readingThemes"
         static let autoTranslateOnHighlight = "pdflite.autoTranslateOnHighlight"
         static let selectionAutoAction = "pdflite.selectionAutoAction"
         static let appearanceMode = "pdflite.appearanceMode"
@@ -224,24 +225,44 @@ final class ReaderSettings {
         static let inspectorWidth = "pdflite.inspectorWidth"
     }
 
+    var isDarkAppearance = false
+    private let defaults: UserDefaults
+    var themes: ReadingThemePreferences {
+        didSet {
+            guard themes != oldValue, let data = try? JSONEncoder().encode(themes) else { return }
+            defaults.set(data, forKey: Key.themes)
+        }
+    }
+
+    var pageAppearance: PageAppearance { themes.appearance(isDark: isDarkAppearance) }
+
+    var readingTheme: ReadingTheme {
+        get { pageAppearance.theme }
+        set { themes.select(newValue, isDark: isDarkAppearance) }
+    }
+
+    func toggleOriginal() {
+        themes.toggleOriginal(isDark: isDarkAppearance)
+    }
+
     var autoTranslateOnHighlight: Bool {
         didSet {
             guard oldValue != autoTranslateOnHighlight else { return }
-            UserDefaults.standard.set(autoTranslateOnHighlight, forKey: Key.autoTranslateOnHighlight)
+            defaults.set(autoTranslateOnHighlight, forKey: Key.autoTranslateOnHighlight)
         }
     }
 
     var selectionAutoAction: SelectionAutoAction {
         didSet {
             guard oldValue != selectionAutoAction else { return }
-            UserDefaults.standard.set(selectionAutoAction.rawValue, forKey: Key.selectionAutoAction)
+            defaults.set(selectionAutoAction.rawValue, forKey: Key.selectionAutoAction)
         }
     }
 
     var appearanceMode: AppearanceMode {
         didSet {
             guard oldValue != appearanceMode else { return }
-            UserDefaults.standard.set(appearanceMode.rawValue, forKey: Key.appearanceMode)
+            defaults.set(appearanceMode.rawValue, forKey: Key.appearanceMode)
             applyAppAppearance()
         }
     }
@@ -252,6 +273,7 @@ final class ReaderSettings {
     /// at launch (applicationDidFinishLaunching).
     func applyAppAppearance() {
         AppAppearanceSynchronizer.applyAppAppearance(appearanceMode.nsAppearance)
+        isDarkAppearance = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
     }
 
     /// Distance multiplier applied to trackpad scroll deltas. 1.0 keeps PDFKit's native feel;
@@ -265,7 +287,7 @@ final class ReaderSettings {
                 return
             }
             guard oldValue != scrollSpeed else { return }
-            UserDefaults.standard.set(scrollSpeed, forKey: Key.scrollSpeed)
+            defaults.set(scrollSpeed, forKey: Key.scrollSpeed)
         }
     }
 
@@ -278,12 +300,15 @@ final class ReaderSettings {
                 return
             }
             guard oldValue != inspectorWidth else { return }
-            UserDefaults.standard.set(inspectorWidth, forKey: Key.inspectorWidth)
+            defaults.set(inspectorWidth, forKey: Key.inspectorWidth)
         }
     }
 
-    init() {
-        let defaults = UserDefaults.standard
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        themes = defaults.data(forKey: Key.themes)
+            .flatMap { try? JSONDecoder().decode(ReadingThemePreferences.self, from: $0) }
+            ?? ReadingThemePreferences()
         // bool(forKey:) returns false when the key is absent — that's our intended default.
         autoTranslateOnHighlight = defaults.bool(forKey: Key.autoTranslateOnHighlight)
         if let raw = defaults.string(forKey: Key.selectionAutoAction),

@@ -22,6 +22,7 @@ struct PDFKitRepresentable: NSViewRepresentable {
         if let document = session.document {
             view.document = document
         }
+        view.applyPageAppearance(session.pageAppearance)
 
         let center = NotificationCenter.default
         center.addObserver(context.coordinator,
@@ -80,6 +81,7 @@ struct PDFKitRepresentable: NSViewRepresentable {
         if view.displayMode != session.displayMode {
             view.displayMode = session.displayMode
         }
+        view.applyPageAppearance(session.pageAppearance)
 
         let hoverablePages = session.hoverableHighlightPageIndexSet
         if view.hoverableHighlightPages != hoverablePages {

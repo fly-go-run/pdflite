@@ -47,6 +47,7 @@ struct PageGridOverlayView: View {
                     LazyVGrid(columns: columns, spacing: OverviewGridLayout.verticalSpacing) {
                         ForEach(0..<session.pageCount, id: \.self) { index in
                             PageGridCard(
+                                appearance: session.pageAppearance,
                                 pageIndex: index,
                                 aspectRatio: session.pageAspectRatio(at: index),
                                 renderPixelWidth: renderPixelWidth,
@@ -109,7 +110,32 @@ struct PageGridOverlayView: View {
     }
 }
 
+/// Reuse the original bitmap for every theme. Only the image layer is filtered, never
+/// the selection border, page number or annotation badges.
+private struct ThemedPageImage: NSViewRepresentable {
+    let image: NSImage
+    let appearance: PageAppearance
+
+    func makeCoordinator() -> PageColorFilter { PageColorFilter() }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSImageView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func makeNSView(context: Context) -> NSImageView {
+        let view = NSImageView()
+        view.imageScaling = .scaleProportionallyUpOrDown
+        return view
+    }
+
+    func updateNSView(_ view: NSImageView, context: Context) {
+        if view.image !== image { view.image = image }
+        context.coordinator.update(appearance, on: view)
+    }
+}
+
 private struct PageGridCard: View {
+    let appearance: PageAppearance
     let pageIndex: Int
     let aspectRatio: CGFloat
     let renderPixelWidth: Int
@@ -130,15 +156,19 @@ private struct PageGridCard: View {
     var body: some View {
         Button(action: onSelect) {
             VStack(spacing: 6) {
-                ZStack {
-                    Color.white
+                Color(nsColor: appearance.theme.paper)
+                .overlay(Color.black.opacity(Double(appearance.dim) / 100))
+                .overlay {
                     if let displayed = image ?? renderer.cachedImage(pageIndex: pageIndex, pixelWidth: renderPixelWidth) {
-                        Image(nsImage: displayed)
-                            .resizable()
-                            .interpolation(.medium)
-                            .aspectRatio(contentMode: .fit)
-                    } else {
-                        Color(nsColor: .controlBackgroundColor).opacity(0.4)
+                        if appearance.theme == .original {
+                            Image(nsImage: displayed)
+                                .resizable()
+                                .interpolation(.medium)
+                                .aspectRatio(contentMode: .fit)
+                        } else {
+                            ThemedPageImage(image: displayed, appearance: appearance)
+                                .allowsHitTesting(false)
+                        }
                     }
                 }
                 .aspectRatio(aspectRatio, contentMode: .fit)

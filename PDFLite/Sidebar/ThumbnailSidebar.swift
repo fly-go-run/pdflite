@@ -12,6 +12,8 @@ import SwiftUI
 /// https://developer.apple.com/documentation/pdfkit/pdfthumbnailview
 /// https://developer.apple.com/documentation/appkit/nsevent/addlocalmonitorforevents(matching:handler:)
 final class ReaderThumbnailView: PDFThumbnailView {
+    let pageColorFilter = PageColorFilter()
+
     /// Same contract as `ReaderPDFView.userInteractionHandler`.
     var userInteractionHandler: (() -> Void)?
 
@@ -48,12 +50,28 @@ final class ReaderThumbnailView: PDFThumbnailView {
     }
 }
 
-struct ThumbnailSidebar: NSViewRepresentable {
+struct ThumbnailSidebar: View {
+    let session: DocumentSession
+
+    var body: some View {
+        GeometryReader { proxy in
+            // Leave room for the native scroller and PDFKit's margins at narrow widths.
+            let width = max(80, min(180, floor(proxy.size.width - 40)))
+            ThumbnailStrip(session: session, width: width)
+        }
+    }
+}
+
+private struct ThumbnailStrip: NSViewRepresentable {
     @Bindable var session: DocumentSession
+    let width: CGFloat
+    @Environment(\.colorScheme) private var scheme
+
+    private var size: CGSize { CGSize(width: width, height: width * 220 / 180) }
 
     func makeNSView(context: Context) -> ReaderThumbnailView {
         let thumbnail = ReaderThumbnailView()
-        thumbnail.thumbnailSize = CGSize(width: 180, height: 220)
+        thumbnail.thumbnailSize = size
         thumbnail.backgroundColor = .clear
         thumbnail.pdfView = session.pdfView
         thumbnail.userInteractionHandler = { [weak session] in session?.noteUserNavigation() }
@@ -61,8 +79,16 @@ struct ThumbnailSidebar: NSViewRepresentable {
     }
 
     func updateNSView(_ thumbnail: ReaderThumbnailView, context: Context) {
+        if thumbnail.thumbnailSize != size { thumbnail.thumbnailSize = size }
         if thumbnail.pdfView !== session.pdfView {
             thumbnail.pdfView = session.pdfView
         }
+        let page = session.pageAppearance
+        // Page numbers sit over a transparent background. Compensate for the night
+        // filter so they contrast with the actual sidebar in both appearances.
+        let inverse: NSAppearance.Name = scheme == .dark ? .aqua : .darkAqua
+        let input: NSAppearance? = page.theme == .ink ? NSAppearance(named: inverse) : nil
+        if thumbnail.appearance !== input { thumbnail.appearance = input }
+        thumbnail.pageColorFilter.update(page, on: thumbnail)
     }
 }

@@ -101,6 +101,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // changes also synchronize directly from ReaderSettings.applyAppAppearance().
         appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.initial, .new]) { _, _ in
             Task { @MainActor in
+                ReaderSettings.shared.isDarkAppearance =
+                    NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
                 AppAppearanceSynchronizer.scheduleSynchronization()
             }
         }

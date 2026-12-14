@@ -348,17 +348,39 @@ final class ReaderPDFView: PDFView {
         }
     }
 
+    private let pageColorFilter = PageColorFilter()
+    private var usesInkBackground = false
+
+    func applyPageAppearance(_ appearance: PageAppearance) {
+        // PDFKit magnifies inside the clip view. Filtering documentView or its clip view
+        // rasterizes before magnification, visibly softening text at fractional zoom.
+        let scroll = documentScrollView
+        let ink = appearance.theme == .ink
+        if ink != usesInkBackground {
+            usesInkBackground = ink
+            refreshPageBackground()
+        }
+        pageColorFilter.update(appearance, on: scroll ?? self)
+    }
+
     func clearTextSelection() {
         setCurrentSelection(nil, animate: false)
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        refreshPageBackground()
+    }
+
+    private func refreshPageBackground() {
+        // The night filter also sees the scroll track and page gaps. Give them a light
+        // input so the resulting track is dark and its thumb remains visible.
+        documentScrollView?.appearance = usesInkBackground ? NSAppearance(named: .aqua) : nil
         // PDFView resolves the semantic color to concrete RGB the moment backgroundColor is
         // set — a live light/dark switch (system toggle or in-app appearance setting) leaves
         // the viewport stuck in the previous scheme. Re-assert under the new appearance.
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            self.backgroundColor = .windowBackgroundColor
+            self.backgroundColor = usesInkBackground ? NSColor(white: 0.92, alpha: 1) : .windowBackgroundColor
         }
     }
 

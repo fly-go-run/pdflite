@@ -185,6 +185,22 @@ private struct ReadingSettingsView: View {
             }
 
             Section {
+                Toggle("随应用外观自动切换", isOn: $settings.themes.automatic)
+                if settings.themes.automatic {
+                    themePicker("浅色外观", selection: $settings.themes.light)
+                    themePicker("深色外观", selection: $settings.themes.dark)
+                } else {
+                    themePicker("页面配色", selection: $settings.readingTheme)
+                }
+            } header: {
+                Text("阅读主题")
+            } footer: {
+                Text("主题应用于所有阅读窗口。夜墨会改变图片明暗，图表浮窗保留原色。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
                 HStack {
                     Slider(value: $settings.scrollSpeed,
                            in: ReaderSettings.scrollSpeedRange,
@@ -235,6 +251,14 @@ private struct ReadingSettingsView: View {
         }
         .formStyle(.grouped)
         .padding(.horizontal, 8)
+    }
+
+    private func themePicker(_ title: String, selection: Binding<ReadingTheme>) -> some View {
+        Picker(title, selection: selection) {
+            ForEach(ReadingTheme.allCases) { theme in
+                Text(theme.label).tag(theme)
+            }
+        }
     }
 }
 
