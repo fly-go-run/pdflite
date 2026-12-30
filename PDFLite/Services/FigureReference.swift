@@ -27,6 +27,8 @@ struct FigureReference: Equatable {
         }
     }
 
+    var shortLabel: String { (kind == .figure ? "图 " : "表 ") + numberToken }
+
     private var numberToken: String { isSupplementary ? "S\(number)" : "\(number)" }
 
     /// Regex fragment matching the label in any spelling. Journals are split between the full

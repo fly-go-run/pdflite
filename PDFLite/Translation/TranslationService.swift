@@ -28,7 +28,7 @@ final class TranslationService {
     /// window, every test that builds a DocumentSession).
     private let injectedRepository: TranslationRepository?
     private var repository: TranslationRepository { injectedRepository ?? .shared }
-    private let configURL: URL
+    let configURL: URL
 
     /// The current translation request. Starts a new one cancels the previous one.
     private(set) var current: TranslationOutput?

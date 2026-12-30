@@ -34,6 +34,7 @@ final class DatabaseMigrationTests: PersistenceTestCase {
             "column document_id INTEGER notnull=1 default=nil pk=0",
             "column group_id TEXT notnull=1 default='' pk=0",
             "column id TEXT notnull=0 default=nil pk=1",
+            "column is_important BOOLEAN notnull=1 default=0 pk=0",
             "column note_content TEXT notnull=0 default=nil pk=0",
             "column page_index INTEGER notnull=1 default=nil pk=0",
             "column selected_text TEXT notnull=0 default=nil pk=0",
@@ -96,6 +97,7 @@ final class DatabaseMigrationTests: PersistenceTestCase {
             "v5_annotation_group_id",
             "v6_documents_file_url_index",
             "v7_reading_location",
+            "v8_annotation_importance",
         ])
         XCTAssertEqual(LegacyDatabase.stages.map(\.identifier), Database.migrator.migrations)
     }
@@ -152,6 +154,9 @@ final class DatabaseMigrationTests: PersistenceTestCase {
             if old["group_id"] == nil {
                 XCTAssertEqual(new["group_id"], old["id"], "legacy annotation is its own group",
                                file: file, line: line)
+            }
+            if old["is_important"] == nil {
+                XCTAssertEqual(new["is_important"], false.databaseValue, file: file, line: line)
             }
         }
         for new in after["documents"] ?? [] where before["documents"]?.first?["last_scroll_x"] == nil {

@@ -44,7 +44,7 @@ enum LegacyDatabase {
         let seed: @Sendable (GRDB.Database) throws -> Void
     }
 
-    static let currentIdentifier = "v7_reading_location"
+    static let currentIdentifier = "v8_annotation_importance"
 
     /// One entry per registered migration, in registration order. `identifier` is the migration
     /// that has just been applied when `seed` runs.
@@ -134,6 +134,9 @@ enum LegacyDatabase {
                         '2026-03-09 09:00:00.000', 4, 1.25, 33.5, 480.25, 0, 3,
                         '2026-03-09 09:00:00.000', '2026-03-09 09:00:00.000')
                 """)
+        },
+        Stage(identifier: "v8_annotation_importance") { db in
+            try db.execute(sql: "UPDATE annotations SET is_important = 1 WHERE group_id = 'grp-multi'")
         },
     ]
 

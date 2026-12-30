@@ -20,11 +20,11 @@ struct DeepSeekClient {
     /// Cancellation: cancel the consuming Task, or call `continuation.finish` from the caller —
     /// the inner streaming Task observes Task.isCancelled and tears down the URLSession bytes
     /// stream.
-    func streamCompletion(messages: [[String: String]]) -> AsyncThrowingStream<String, Error> {
+    func streamCompletion(messages: [[String: String]], imagePNG: Data? = nil) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
             let request: URLRequest
             do {
-                request = try makeRequest(messages: messages)
+                request = try makeRequest(messages: messages, imagePNG: imagePNG)
             } catch {
                 continuation.finish(throwing: error)
                 return
@@ -108,7 +108,7 @@ struct DeepSeekClient {
 
     // MARK: - Request building
 
-    private func makeRequest(messages: [[String: String]]) throws -> URLRequest {
+    func makeRequest(messages: [[String: String]], imagePNG: Data? = nil) throws -> URLRequest {
         var request = URLRequest(url: config.endpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = 60
@@ -116,9 +116,23 @@ struct DeepSeekClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
+        var wireMessages: [[String: Any]] = messages
+        if let imagePNG {
+            guard let last = messages.indices.last, messages[last]["role"] == "user",
+                  let prompt = messages[last]["content"], !imagePNG.isEmpty else {
+                throw TranslationStreamError.server(message: "缺少读图内容")
+            }
+            wireMessages[last]["content"] = [
+                ["type": "text", "text": prompt],
+                ["type": "image_url", "image_url": [
+                    "url": "data:image/png;base64," + imagePNG.base64EncodedString()
+                ]]
+            ] as [[String: Any]]
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         let body: [String: Any] = [
             "model": config.model,
-            "messages": messages,
+            "messages": wireMessages,
             "stream": true,
             "temperature": 0.2
         ]

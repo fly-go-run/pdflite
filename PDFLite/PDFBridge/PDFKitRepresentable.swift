@@ -11,6 +11,7 @@ struct PDFKitRepresentable: NSViewRepresentable {
 
     func makeNSView(context: Context) -> ReaderPDFView {
         let view = ReaderPDFView()
+        view.regionCapture.session = session
         view.autoScales = true
         view.displayMode = session.displayMode
         view.displayDirection = .vertical
@@ -56,7 +57,10 @@ struct PDFKitRepresentable: NSViewRepresentable {
             coordinator?.session?.enterOverviewFromZoom(trigger)
         }
         view.userInteractionHandler = { [weak coordinator = context.coordinator] in
-            coordinator?.session?.noteUserNavigation()
+            coordinator?.session?.noteUserNavigation(fromViewport: true)
+        }
+        view.liveZoomChanged = { [weak coordinator = context.coordinator] active in
+            coordinator?.session?.isViewportZooming = active
         }
         // SwiftUI hands over the view unsized; a pending reading-location restore waits for
         // the first real size (see DocumentSession.restoreBridgeIfNeeded).
@@ -93,7 +97,7 @@ struct PDFKitRepresentable: NSViewRepresentable {
             view.cachedScrollSpeed = scrollSpeed
         }
 
-        let isInteractive = !session.isOverviewGridActive
+        let isInteractive = !session.isOverviewGridActive && session.annotationReview == nil && !session.isVisitingRecall
         if view.isViewportInteractive != isInteractive {
             view.isViewportInteractive = isInteractive
         }
@@ -299,7 +303,7 @@ struct PDFKitRepresentable: NSViewRepresentable {
         @objc private func willStartLiveScroll(_ notification: Notification) {
             // Finger just touched the trackpad (or grabbed the scroller): a user-driven scroll,
             // unlike the bounds changes PDFKit makes on its own while laying out.
-            session?.noteUserNavigation()
+            session?.noteUserNavigation(fromViewport: true)
             // Cancel background thumbnail warmup while scrolling so it never contends with
             // PDFView's visible tile rasterization on the same PDFDocument.
             session?.cancelActivePageWarmup()

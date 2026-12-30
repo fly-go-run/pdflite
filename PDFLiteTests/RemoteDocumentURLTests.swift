@@ -72,6 +72,10 @@ final class RemoteDocumentURLTests: XCTestCase {
             Case(input: "https://alphaxiv.org/abs/2510.26692", download: "https://arxiv.org/pdf/2510.26692", arxiv: "2510.26692"),
             Case(input: "https://www.alphaxiv.org/abs/2510.26692v2", download: "https://arxiv.org/pdf/2510.26692v2", arxiv: "2510.26692v2"),
             Case(input: "https://www.alphaxiv.org/overview/2510.26692", download: "https://arxiv.org/pdf/2510.26692", arxiv: "2510.26692"),
+            Case(input: "https://www.alphaxiv.org/pdf/2510.26692v2.pdf", download: "https://arxiv.org/pdf/2510.26692v2", arxiv: "2510.26692v2"),
+            Case(input: "https://doi.org/10.48550/arXiv.2510.26692", download: "https://arxiv.org/pdf/2510.26692", arxiv: "2510.26692"),
+            Case(input: "10.48550/arXiv.2510.26692v2", download: "https://arxiv.org/pdf/2510.26692v2", arxiv: "2510.26692v2"),
+            Case(input: "doi:10.48550/arXiv.cs.CL/0301012", download: "https://arxiv.org/pdf/cs.CL/0301012", arxiv: "cs.CL/0301012"),
         ])
     }
 

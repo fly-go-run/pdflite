@@ -8,7 +8,7 @@ struct AnnotationRecord: Codable, FetchableRecord, PersistableRecord, Equatable 
     var groupId: String             // shared by all rows of one logical (possibly multi-page) highlight
     var documentId: Int64
     var pageIndex: Int
-    var annotationType: String      // "highlight" for now
+    var annotationType: String      // "highlight" or "mark" (line rects), "region" (page rectangle)
     var boundsJSON: String          // [[x,y,w,h], ...] in page coordinates
     var color: String?              // "#RRGGBBAA"
     var selectedText: String?
@@ -16,6 +16,7 @@ struct AnnotationRecord: Codable, FetchableRecord, PersistableRecord, Equatable 
     var translationId: Int64?       // bound translation row, set by auto-translate-on-highlight
     var createdAt: Date
     var updatedAt: Date
+    var isImportant: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -30,6 +31,7 @@ struct AnnotationRecord: Codable, FetchableRecord, PersistableRecord, Equatable 
         case translationId = "translation_id"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+        case isImportant = "is_important"
     }
 }
 

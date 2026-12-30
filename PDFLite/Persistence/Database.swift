@@ -174,6 +174,12 @@ final class Database: Sendable {
             }
         }
 
+        m.registerMigration("v8_annotation_importance") { db in
+            try db.alter(table: "annotations") { t in
+                t.add(column: "is_important", .boolean).notNull().defaults(to: false)
+            }
+        }
+
         return m
     }
 }

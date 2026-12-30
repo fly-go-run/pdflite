@@ -13,6 +13,8 @@ final class FigurePreviewPanelController {
     private var presentedId: UUID?
 
     var onJump: (() -> Void)?
+    var onCollect: (() -> Void)?
+    var onInspect: (() -> Void)?
     var onTogglePin: (() -> Void)?
     var onToggleFullPage: (() -> Void)?
     var onClose: (() -> Void)?
@@ -66,6 +68,8 @@ final class FigurePreviewPanelController {
         FigurePreviewView(
             state: state,
             onJump: { [weak self] in self?.onJump?() },
+            onCollect: { [weak self] in self?.onCollect?() },
+            onInspect: { [weak self] in self?.onInspect?() },
             onTogglePin: { [weak self] in self?.onTogglePin?() },
             onToggleFullPage: { [weak self] in self?.onToggleFullPage?() },
             onClose: { [weak self] in self?.onClose?() }
@@ -166,6 +170,8 @@ final class FigurePreviewPanelController {
 struct FigurePreviewView: View {
     let state: FigurePreviewState
     let onJump: () -> Void
+    let onCollect: () -> Void
+    let onInspect: () -> Void
     let onTogglePin: () -> Void
     let onToggleFullPage: () -> Void
     let onClose: () -> Void
@@ -179,7 +185,10 @@ struct FigurePreviewView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
+            ViewThatFits(in: .horizontal) {
+                header(compact: false)
+                header(compact: true)
+            }
             Divider().opacity(0.6)
             imageArea
         }
@@ -194,18 +203,37 @@ struct FigurePreviewView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private var header: some View {
+    private func header(compact: Bool) -> some View {
         HStack(spacing: 6) {
             Text(state.content.reference.canonicalLabel)
                 .font(.system(size: 12, weight: .semibold))
-            Text("第 \(state.content.pageIndex + 1) 页")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
+            if !compact {
+                Text("第 \(state.content.pageIndex + 1) 页")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
 
             Spacer(minLength: 8)
 
+            Button(action: onInspect) {
+                Image(systemName: "text.viewfinder").frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help("读图（仅图表局部）")
+            .accessibilityLabel("读图")
+            .disabled(state.showsFullPage)
+
+            Button(action: onCollect) {
+                Image(systemName: "bookmark").frame(width: 22, height: 22)
+            }
+            .buttonStyle(.plain)
+            .help("收藏图表局部")
+            .accessibilityLabel("收藏图表局部")
+            .disabled(state.showsFullPage)
+
             headerButton(
+                compact: compact,
                 systemName: state.showsFullPage ? "rectangle.compress.vertical" : "doc",
                 title: state.showsFullPage ? "局部" : "整页",
                 helpText: state.showsFullPage ? "切换回图表裁切视图" : "展开查看目标整页",
@@ -214,6 +242,7 @@ struct FigurePreviewView: View {
             )
 
             headerButton(
+                compact: compact,
                 systemName: state.isPinned ? "pin.fill" : "pin",
                 title: state.isPinned ? "已固定" : "固定",
                 helpText: state.isPinned ? "取消固定（滚动或点击正文后自动关闭）" : "固定在屏幕上，滚动阅读时保持对照（可拖动）",
@@ -222,6 +251,7 @@ struct FigurePreviewView: View {
             )
 
             headerButton(
+                compact: compact,
                 systemName: "arrow.right.circle",
                 title: "跳转",
                 helpText: "跳转到 \(state.content.reference.canonicalLabel)（⌘[ 可返回）",
@@ -257,6 +287,7 @@ struct FigurePreviewView: View {
     }
 
     private func headerButton(
+        compact: Bool,
         systemName: String,
         title: String,
         helpText: String,
@@ -267,8 +298,9 @@ struct FigurePreviewView: View {
             HStack(spacing: 3) {
                 Image(systemName: systemName)
                     .font(.system(size: 11))
-                Text(title)
-                    .font(.system(size: 11, weight: .medium))
+                if !compact {
+                    Text(title).font(.system(size: 11, weight: .medium))
+                }
             }
             .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
             .padding(.horizontal, 6)
@@ -281,5 +313,6 @@ struct FigurePreviewView: View {
         }
         .buttonStyle(.plain)
         .help(helpText)
+        .accessibilityLabel(title)
     }
 }

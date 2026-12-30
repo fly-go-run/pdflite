@@ -19,12 +19,14 @@ extension KeyboardShortcuts.Name {
     static let fitWidth            = Self("fitWidth", default: .init(.nine, modifiers: .command))
     static let actualSize          = Self("actualSize", default: .init(.zero, modifiers: .command))
     static let nextPage            = Self("nextPage", default: .init(.rightArrow, modifiers: .command))
+    static let enterPage           = Self("enterPage", default: .init(.g, modifiers: [.command, .option]))
     static let previousPage        = Self("previousPage", default: .init(.leftArrow, modifiers: .command))
     static let firstPage           = Self("firstPage", default: .init(.upArrow, modifiers: [.command, .option]))
     static let lastPage            = Self("lastPage", default: .init(.downArrow, modifiers: [.command, .option]))
     static let goBack              = Self("goBack", default: .init(.leftBracket, modifiers: .command))
     static let goForward           = Self("goForward", default: .init(.rightBracket, modifiers: .command))
     static let translateSelection  = Self("translateSelection", default: .init(.t, modifiers: [.command, .control]))
+    static let markSelection       = Self("markSelection", default: .init(.d, modifiers: .command))
     static let highlightSelection  = Self("highlightSelection", default: .init(.h, modifiers: [.command, .control]))
 }
 
@@ -62,6 +64,7 @@ enum ShortcutCatalog {
         ShortcutSection(title: "导航", entries: [
             ShortcutEntry(name: .nextPage, title: "下一页"),
             ShortcutEntry(name: .previousPage, title: "上一页"),
+            ShortcutEntry(name: .enterPage, title: "前往页码"),
             ShortcutEntry(name: .firstPage, title: "首页"),
             ShortcutEntry(name: .lastPage, title: "末页"),
             ShortcutEntry(name: .goBack, title: "后退"),
@@ -69,6 +72,7 @@ enum ShortcutCatalog {
         ]),
         ShortcutSection(title: "选区动作", entries: [
             ShortcutEntry(name: .translateSelection, title: "翻译选区"),
+            ShortcutEntry(name: .markSelection, title: "标记选区"),
             ShortcutEntry(name: .highlightSelection, title: "高亮选区")
         ])
     ]

@@ -88,7 +88,7 @@ final class RemoteDocumentLibraryTests: XCTestCase {
         let rejected: [String?] = [
             nil, "", "   ", "\n\t",
             "[2510.26692]",               // only the id prefix
-            "paper.pdf", "2510.26692v2.pdf", "main.tex", "draft.docx",   // filenames
+            "paper.pdf", "My Paper.pdf", "final draft.docx", "2510.26692v2.pdf", "main.tex", "draft.docx",   // filenames
             "2510.26692", "2510.26692v2", "arXiv:2510.26692", "cs.CL/0301012",  // ids
             "a439842ff6", "A439842FF6",   // web tokens
             "https://arxiv.org/abs/2510.26692", "www.example.com/paper",  // URLs

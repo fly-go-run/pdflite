@@ -1,9 +1,13 @@
 import AppKit
 import SwiftUI
 
-/// Owns the lifecycle of the NSPanel that floats next to the user's selection. One controller
-/// per ReaderWindow. The controller does not subscribe to anything itself — the SwiftUI layer
-/// calls `present(near:)`, `update(...)`, and `dismiss()` in response to session state changes.
+struct SelectionPanelAnchor {
+    let bounds: NSRect
+    let firstLineMidX: CGFloat
+    let lastLineMidX: CGFloat
+}
+
+/// A nonactivating panel per reader window. Keep the PDF view as first responder.
 @MainActor
 final class SelectionPanelController {
     private var panel: NSPanel?
@@ -11,6 +15,7 @@ final class SelectionPanelController {
     private weak var parentWindow: NSWindow?
 
     var onTranslate: (() -> Void)?
+    var onMark: (() -> Void)?
     var onHighlight: (() -> Void)?
     var onCopy: (() -> Void)?
     var onCancel: (() -> Void)?
@@ -22,19 +27,14 @@ final class SelectionPanelController {
     /// translation can't flip an oversized selection's hint back into the action buttons.
     private var isSelectionTooLong = false
 
-    /// Show or move the panel so it sits just above `screenRect` (the screen-space bounds of the
-    /// current selection), its leading edge at `startX` (where the selection begins), kept inside
-    /// `viewport` (the PDF view's screen frame). Translation state, if any, is rendered in the preview area;
-    /// `figureReference` is non-nil when the selection looks like "Figure 3" / "Table 2" and
-    /// adds a jump button to the action row. `selectionTooLong` swaps the action row for a
-    /// one-line hint.
+    private var pendingDismissal: Task<Void, Never>?
+
     func present(
-        near screenRect: NSRect,
+        near anchor: SelectionPanelAnchor,
         translation: TranslationOutput?,
         figureReference: FigureReference?,
         inspectorOpen: Bool,
         selectionTooLong: Bool = false,
-        startX: CGFloat? = nil,
         viewport: NSRect? = nil,
         ownerWindow: NSWindow?
     ) {
@@ -50,19 +50,22 @@ final class SelectionPanelController {
             host?.rootView = view
         }
 
-        guard let panel else { return }
-        attach(panel, to: ownerWindow)
-        let size = panelSize(
-            translation: translation,
-            figureReference: figureReference,
-            inspectorOpen: inspectorOpen,
-            selectionTooLong: selectionTooLong
-        )
-        let origin = clampedOrigin(for: size, near: screenRect, startX: startX, viewport: viewport)
+        guard let panel, let host else { return }
+        let entering = !isVisible
+        pendingDismissal?.cancel()
+        pendingDismissal = nil
+        panel.ignoresMouseEvents = false
+        // Measure the actual labels, including optional figure and translation actions.
+        // An oversized transparent window would swallow clicks on the surrounding PDF.
+        let fitting = host.sizeThatFits(in: NSSize(width: 400, height: 150))
+        let size = NSSize(width: ceil(fitting.width), height: ceil(fitting.height))
+        let origin = clampedOrigin(for: size, near: anchor, viewport: viewport)
         panel.setFrame(NSRect(origin: origin, size: size), display: false)
-        if !panel.isVisible {
-            panel.orderFrontRegardless()
+        if entering {
+            animateAppearance(above: origin.y >= anchor.bounds.maxY)
         }
+        attach(panel, to: ownerWindow)
+        if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
     func update(
@@ -70,7 +73,7 @@ final class SelectionPanelController {
         figureReference: FigureReference?,
         inspectorOpen: Bool
     ) {
-        guard panel?.isVisible == true else { return }
+        guard isVisible else { return }
         host?.rootView = makeView(
             translation: translation,
             figureReference: figureReference,
@@ -78,16 +81,56 @@ final class SelectionPanelController {
         )
     }
 
-    func dismiss() {
-        if let panel {
-            parentWindow?.removeChildWindow(panel)
-            parentWindow = nil
+    func dismiss(animated: Bool = true) {
+        guard let panel else { return }
+        if animated, panel.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+           let layer = host?.view.layer {
+            guard pendingDismissal == nil else { return }
+            panel.ignoresMouseEvents = true
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = layer.presentation()?.opacity ?? 1
+            fade.toValue = 0
+            fade.duration = 0.09
+            fade.fillMode = .forwards
+            fade.isRemovedOnCompletion = false
+            layer.add(fade, forKey: "selectionFade")
+            pendingDismissal = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+                self?.dismiss(animated: false)
+            }
+            return
         }
-        panel?.orderOut(nil)
+
+        pendingDismissal?.cancel()
+        pendingDismissal = nil
+        parentWindow?.removeChildWindow(panel)
+        parentWindow = nil
+        panel.orderOut(nil)
     }
 
     var isVisible: Bool {
-        panel?.isVisible ?? false
+        pendingDismissal == nil && panel?.isVisible == true
+    }
+
+    // Animate the surface only. Its screen anchor stays fixed through layout and streaming.
+    private func animateAppearance(above: Bool) {
+        guard let view = host?.view, let layer = view.layer else { return }
+        layer.removeAnimation(forKey: "selectionFade")
+        layer.removeAnimation(forKey: "selectionLift")
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0
+        fade.toValue = 1
+        let lift = CABasicAnimation(keyPath: "transform.translation.y")
+        lift.fromValue = above == view.isFlipped ? 3 : -3
+        lift.toValue = 0
+        for animation in [fade, lift] {
+            animation.duration = 0.145
+            animation.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.72, 0.3, 1)
+        }
+        layer.add(fade, forKey: "selectionFade")
+        layer.add(lift, forKey: "selectionLift")
     }
 
     // MARK: - Build
@@ -103,6 +146,7 @@ final class SelectionPanelController {
             inspectorOpen: inspectorOpen,
             isSelectionTooLong: isSelectionTooLong,
             onTranslate: { [weak self] in self?.onTranslate?() },
+            onMark: { [weak self] in self?.onMark?() },
             onHighlight: { [weak self] in self?.onHighlight?() },
             onCopy: { [weak self] in self?.onCopy?() },
             onCancel: { [weak self] in self?.onCancel?() },
@@ -115,14 +159,17 @@ final class SelectionPanelController {
 
     private func buildPanel(initialView: SelectionFloatingView) {
         let host = NSHostingController(rootView: initialView)
+        host.sizingOptions = []
+        host.view.wantsLayer = true
 
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 300, height: 44),
+            contentRect: .zero,
             styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         panel.contentViewController = host
+        panel.animationBehavior = .none
         panel.isFloatingPanel = true
         panel.becomesKeyOnlyIfNeeded = true
         panel.hidesOnDeactivate = false
@@ -149,82 +196,41 @@ final class SelectionPanelController {
         parentWindow = ownerWindow
     }
 
-    private func panelSize(
-        translation: TranslationOutput?,
-        figureReference: FigureReference?,
-        inspectorOpen: Bool,
-        selectionTooLong: Bool
-    ) -> NSSize {
-        // A single hint line: same footprint as the plain action row.
-        if selectionTooLong {
-            return NSSize(width: inspectorOpen ? 180 : 300, height: 44)
-        }
-
-        // Inspector-open compact mode: icon-only buttons, no preview row. Stay narrow so the
-        // panel doesn't shadow the user's reading area.
-        if inspectorOpen {
-            let width: CGFloat = figureReference != nil ? 240 : 180
-            return NSSize(width: width, height: 44)
-        }
-
-        let hasPreview = translation.map { output in
-            output.errorMessage != nil
-                || output.isStreaming
-        } ?? false
-
-        let width: CGFloat
-        if figureReference != nil {
-            width = 350
-        } else if translation?.isStreaming == true {
-            width = 330
-        } else {
-            width = 300
-        }
-
-        // A missing-key error is one line plus the settings button, so it needs no more room than
-        // the streaming preview; other errors may wrap to three lines.
-        if translation?.errorMessage != nil, translation?.errorKind != .needsConfiguration {
-            return NSSize(width: width, height: 100)
-        }
-        return NSSize(width: width, height: hasPreview ? 72 : 44)
-    }
-
-    /// Place the panel above the selection, leading edge at where the selection starts: the text
-    /// below a selection is what the reader reads next, the text above has already been read.
-    /// Flip below the selection only when there's no room above, then clamp inside the PDF view
-    /// (so the card never covers the toolbar) and the screen the rect belongs to.
+    /// Keep the menu inside the PDF viewport, away from the window toolbar.
     private func clampedOrigin(
         for panelSize: NSSize,
-        near rect: NSRect,
-        startX: CGFloat?,
+        near anchor: SelectionPanelAnchor,
         viewport: NSRect?
     ) -> NSPoint {
-        let screen = NSScreen.screens.first(where: { $0.frame.intersects(rect) })
+        let screen = NSScreen.screens.first(where: { $0.frame.intersects(anchor.bounds) })
             ?? NSScreen.main
             ?? NSScreen.screens.first
         var bounds = screen?.visibleFrame ?? .infinite
         if let viewport, bounds.intersects(viewport) {
             bounds = bounds.intersection(viewport)
         }
-        return Self.panelOrigin(size: panelSize, selection: rect, startX: startX, bounds: bounds)
+        return Self.panelOrigin(size: panelSize, anchor: anchor, bounds: bounds)
     }
 
     /// Pure placement math (screen coordinates, y up), split out for tests.
     nonisolated static func panelOrigin(
         size panelSize: NSSize,
-        selection rect: NSRect,
-        startX: CGFloat?,
+        anchor: SelectionPanelAnchor,
         bounds: NSRect
     ) -> NSPoint {
-        let gap: CGFloat = 6
+        let rect = anchor.bounds
+        let gap: CGFloat = 7
         let margin: CGFloat = 4
         let yAbove = rect.maxY + gap
         let yBelow = rect.minY - panelSize.height - gap
-        let fitsAbove = yAbove + panelSize.height <= bounds.maxY - margin
-        var origin = NSPoint(x: startX ?? rect.minX, y: fitsAbove ? yAbove : yBelow)
+        let above = bounds.maxY - margin - yAbove
+        let below = rect.minY - gap - bounds.minY - margin
+        let useBelow = above < panelSize.height && below > above
+        let center = useBelow ? anchor.lastLineMidX : anchor.firstLineMidX
+        var origin = NSPoint(x: (center - panelSize.width / 2).rounded(), y: useBelow ? yBelow : yAbove)
 
         guard !bounds.isInfinite else { return origin }
-        origin.x = min(max(origin.x, bounds.minX + margin), bounds.maxX - panelSize.width - margin)
+        origin.x = max(bounds.minX + margin, min(origin.x, bounds.maxX - panelSize.width - margin))
         origin.y = min(max(origin.y, bounds.minY + margin), bounds.maxY - panelSize.height - margin)
         return origin
     }

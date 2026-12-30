@@ -84,28 +84,30 @@ struct PageGridOverlayView: View {
                     session.updateOverviewViewportWidth(newWidth)
                 }
             }
-            .background(
-                OverviewGestureMonitor(
-                    hostWindow: session.hostWindow ?? session.pdfView?.window,
-                    onMagnify: { magnification in
-                        session.adjustOverviewZoom(
-                            magnification: magnification,
-                            hoveredPageIndex: hoverTracker.pageIndex,
-                            viewportWidth: viewportWidth
-                        )
-                    },
-                    onCommandScroll: { delta in
-                        session.adjustOverviewZoom(
-                            commandScrollDelta: delta,
-                            hoveredPageIndex: hoverTracker.pageIndex,
-                            viewportWidth: viewportWidth
-                        )
-                    },
-                    onEscape: {
-                        session.exitOverview(selectingPage: nil, restorePreOverviewScale: true)
-                    }
-                )
-            )
+            .background {
+                if session.annotationReview == nil {
+                    OverviewGestureMonitor(
+                        hostWindow: session.hostWindow ?? session.pdfView?.window,
+                        onMagnify: { magnification in
+                            session.adjustOverviewZoom(
+                                magnification: magnification,
+                                hoveredPageIndex: hoverTracker.pageIndex,
+                                viewportWidth: viewportWidth
+                            )
+                        },
+                        onCommandScroll: { delta in
+                            session.adjustOverviewZoom(
+                                commandScrollDelta: delta,
+                                hoveredPageIndex: hoverTracker.pageIndex,
+                                viewportWidth: viewportWidth
+                            )
+                        },
+                        onEscape: {
+                            session.exitOverview(selectingPage: nil, restorePreOverviewScale: true)
+                        }
+                    )
+                }
+            }
         }
     }
 }

@@ -97,8 +97,80 @@ final class DocumentSession {
     /// the document changes. Views read `persistenceNotice`; everything posts through `notices`.
     let notices = NoticeBoard()
     var persistenceNotice: SessionNotice? { notices.current }
-    @ObservationIgnored private let documentRepository: DocumentRepository
+    @ObservationIgnored let documentRepository: DocumentRepository
     @ObservationIgnored private let annotationRepository: AnnotationRepository
+    let recall: RecallLibrary
+    // A visit is independent of the shelf we may already have opened this paper from.
+    private(set) var recallVisit: RecallLibrary?
+    @ObservationIgnored private weak var previousReaderFocus: NSView?
+    var isVisitingRecall: Bool { recallVisit != nil }
+    var canVisitRecall: Bool {
+        hasDocument && !isOverviewGridActive && annotationReview == nil &&
+            regionDraft == nil && !regionArmed && !regionWritePending
+    }
+
+    func toggleRecallVisit() {
+        if isVisitingRecall { endRecallVisit(); return }
+        // Option-drag starts a capture directly, without arming the toolbar button.
+        guard canVisitRecall, pdfView?.regionCapture.dragging != true else { return }
+        figureReading = nil
+        let window = hostWindow ?? pdfView?.window
+        if let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor {
+            previousReaderFocus = editor.delegate as? NSView
+        } else {
+            previousReaderFocus = window?.firstResponder as? NSView
+        }
+        let visit = RecallLibrary(repository: annotationRepository)
+        visit.isPresented = true
+        recallVisit = visit
+        window?.makeFirstResponder(nil)
+    }
+
+    func endRecallVisit() {
+        guard let visit = recallVisit else { return }
+        visit.previewID = nil
+        recallVisit = nil
+        defer { previousReaderFocus = nil }
+        guard let window = hostWindow ?? pdfView?.window else { return }
+        if let focus = previousReaderFocus, focus.window === window, window.makeFirstResponder(focus) { return }
+        if let pdfView, pdfView.window === window { window.makeFirstResponder(pdfView) }
+    }
+    private weak var visitOrigin: DocumentSession?
+    private var originURL: URL?
+    func setReadingOrigin(_ source: DocumentSession?) {
+        visitOrigin = source
+        originURL = source?.requestedURL
+    }
+    private var availableReader: DocumentSession? {
+        guard let source = visitOrigin, source.hostWindow != nil, source.hasDocument,
+              source.requestedURL == originURL else { return nil }
+        return source
+    }
+    var returnsToReader: Bool { availableReader != nil }
+    weak var recallOrigin: DocumentSession?
+    private var availableShelf: DocumentSession? {
+        guard let origin = recallOrigin, origin.canAcceptOpen, origin.hostWindow != nil else { return nil }
+        return origin
+    }
+
+    var returnsToRecall: Bool { (availableShelf ?? self).recall.isPresented }
+    var shelfActionTitle: String {
+        if let source = availableReader { return "回到「\(source.title)」第 \(source.currentPageIndex + 1) 页" }
+        return returnsToRecall ? "回到回顾" : "回到书架"
+    }
+
+    func returnToShelf() {
+        if let window = availableReader?.hostWindow {
+            setReadingOrigin(nil)
+            window.makeKeyAndOrderFront(nil)
+        } else if let window = availableShelf?.hostWindow {
+            recallOrigin = nil
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            closeDocument()
+        }
+    }
+    @ObservationIgnored private var pendingRecall: (documentID: Int64, groupID: String)?
     @ObservationIgnored private let translationRepository: TranslationRepository
     @ObservationIgnored private let didOpenDocument: (URL) -> Void
     /// Called when an open is refused because the file is gone, so stale recents entries
@@ -114,6 +186,12 @@ final class DocumentSession {
     private(set) var documentId: Int64?
     private(set) var pageCount: Int = 0
     private(set) var currentPageIndex: Int = 0
+    var pageEntryRequested = false
+    var pageControlsVisible = false
+    var canEnterPage: Bool {
+        hasDocument && !isOverviewGridActive && !regionArmed && regionFeedback == nil &&
+            annotationReview == nil && !isVisitingRecall
+    }
     private(set) var loadError: String?
     /// Non-nil while waiting for the user to enter a password for an encrypted PDF.
     private(set) var lockedDocumentPrompt: LockedDocumentPrompt?
@@ -151,8 +229,10 @@ final class DocumentSession {
     /// True while the viewport is actively scrolling (drag or momentum). The floating selection
     /// panel hides during scroll and re-presents at the selection's new position on idle.
     private(set) var isViewportScrolling = false
+    var isViewportZooming = false
     var isSidebarVisible: Bool = false {
         didSet {
+            if !isSidebarVisible { annotationReview = nil }
             if isSidebarVisible && sidebarTab == .outline {
                 updateActiveOutlineItem()
             }
@@ -160,6 +240,7 @@ final class DocumentSession {
     }
     var sidebarTab: SidebarTab = .outline {
         didSet {
+            if sidebarTab != .annotations { annotationReview = nil }
             if isSidebarVisible && sidebarTab == .outline {
                 updateActiveOutlineItem()
             }
@@ -205,7 +286,168 @@ final class DocumentSession {
     private(set) var annotationService: AnnotationService?
     private(set) var annotationsReady = false
     /// Logical highlights for the current document, ordered top-to-bottom by page.
-    private(set) var highlights: [HighlightItem] = []
+    private(set) var highlights: [HighlightItem] = [] {
+        didSet {
+            if let save = lastBookmarkSave, !highlights.contains(where: { $0.id == save.id }) {
+                lastBookmarkSave = nil
+            }
+            if let feedback = regionFeedback, !highlights.contains(where: { $0.id == feedback.groupID }) {
+                regionFeedback = nil
+            }
+            if let selectedHighlightID, !highlights.contains(where: { $0.id == selectedHighlightID }) {
+                self.selectedHighlightID = nil
+            }
+            if let change = importanceChange, !highlights.contains(where: { $0.id == change.groupID }) {
+                importanceChange = nil
+            }
+            if let peek = bookmarkPeek, !highlights.contains(where: { $0.id == peek.id }) {
+                bookmarkPeek = nil
+            }
+            if let review = regularReview, !highlights.contains(where: { $0.id == review.id }) {
+                regularReview = nil
+                regionDraft = nil
+            }
+        }
+    }
+    private(set) var selectedHighlightID: String?
+    /// Only a new save should light up its group. Reloading or remounting
+    /// the rail must not replay feedback for an earlier document visit.
+    private(set) var lastBookmarkSave: (id: String, until: ContinuousClock.Instant)?
+
+    private func signalBookmarkSave(_ id: String) {
+        lastBookmarkSave = (id, .now.advanced(by: .milliseconds(1050)))
+    }
+    @ObservationIgnored private var insertions: [String: Task<Void, Error>] = [:]
+    @ObservationIgnored private var importanceWrites: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+
+    struct ImportanceChange: Identifiable, Equatable {
+        let id = UUID()
+        let groupID: String
+        let isImportant: Bool
+    }
+    private(set) var importanceChange: ImportanceChange?
+
+    var activeHighlightID: String? {
+        if let review = annotationReview { return review.id }
+        guard let selectedHighlightID, let item = highlights.first(where: { $0.id == selectedHighlightID }),
+              (item.pageIndex...item.endPageIndex).contains(currentPageIndex) else { return nil }
+        return selectedHighlightID
+    }
+
+    /// Chain writes for this logical highlight only. A drag can follow creation before
+    /// the insert commits, or be undone while SQLite is busy.
+    func setImportant(_ value: Bool, groupID: String, undoing: Bool = false) {
+        guard let documentId, highlights.contains(where: { $0.id == groupID }) else { return }
+        let token = UUID()
+        let prior = importanceWrites[groupID]?.task
+        let insert = insertions[groupID]
+        let generation = openGeneration
+        let repository = annotationRepository
+        let task = Task { [weak self] in
+            defer {
+                if self?.importanceWrites[groupID]?.id == token { self?.importanceWrites[groupID] = nil }
+            }
+            await prior?.value
+            do {
+                try await insert?.value
+                try await repository.setImportant(value, documentId: documentId, groupId: groupID)
+                guard let self, self.openGeneration == generation,
+                      let index = self.highlights.firstIndex(where: { $0.id == groupID }) else { return }
+                guard self.highlights[index].isImportant != value else { return }
+                self.highlights[index].isImportant = value
+                self.regionFeedback = nil
+                self.importanceChange = undoing ? nil : ImportanceChange(groupID: groupID, isImportant: value)
+            } catch {
+                guard let self, self.openGeneration == generation,
+                      self.highlights.contains(where: { $0.id == groupID }) else { return }
+                self.notices.post(.transient("无法保存重点标记，请重试"))
+            }
+        }
+        importanceWrites[groupID] = (token, task)
+    }
+
+    func undoImportance() {
+        guard let change = importanceChange else { return }
+        importanceChange = nil
+        setImportant(!change.isImportant, groupID: change.groupID, undoing: true)
+    }
+    /// Window-local review is separate from the hover translation and from reading history.
+    struct BookmarkContext: Equatable {
+        enum Trigger { case pull, space, click }
+        let trigger: Trigger
+        let anchorY: CGFloat
+        /// Only a page group is bounded. The full index keeps its live category filter.
+        let members: Set<String>?
+    }
+
+    struct AnnotationReview: Equatable {
+        var id: HighlightItem.ID
+        let momentary: Bool
+        let filter: BookmarkFilter
+        let bookmark: BookmarkContext?
+    }
+    private var regularReview: AnnotationReview?
+    private var bookmarkPeek: AnnotationReview?
+    /// A temporary peek can cover another preview. Name the immediate destination.
+    var reviewReturnTitle: String {
+        if bookmarkPeek != nil && regularReview != nil { return "回到预览" }
+        return "回到第 \(currentPageIndex + 1) 页"
+    }
+
+    private(set) var annotationReview: AnnotationReview? {
+        get { bookmarkPeek ?? regularReview }
+        set {
+            if newValue?.id != annotationReview?.id { regionDraft = nil }
+            bookmarkPeek = nil
+            regularReview = newValue
+        }
+    }
+
+    var reviewItems: [HighlightItem] {
+        guard let annotationReview else { return [] }
+        // Removing the current star should not abruptly close the page being read.
+        let rows = annotationReview.filter.rows(in: highlights, keeping: annotationReview.id)
+        guard let members = annotationReview.bookmark?.members else { return rows }
+        return rows.filter { members.contains($0.id) }
+    }
+
+    var reviewIndex: Int? {
+        guard let annotationReview else { return nil }
+        return reviewItems.firstIndex { $0.id == annotationReview.id }
+    }
+
+    func reviewHighlight(_ item: HighlightItem, momentary: Bool = false, filter: BookmarkFilter = .all,
+                         bookmark: BookmarkContext? = nil) {
+        guard filter.rows(in: highlights).contains(where: { $0.id == item.id }) else { return }
+        guard bookmark?.members?.contains(item.id) != false else { return }
+        let borrowing = bookmark.map { $0.trigger != .click } ?? false
+        if borrowing && (regionDraft != nil || regionArmed || regularReview?.momentary == true) { return }
+        regionArmed = false
+        regionFeedback = nil
+        dismissHighlightPreview()
+        dismissReferencePreview()
+        dismissFigurePreviewIfUnpinned()
+        let review = AnnotationReview(id: item.id, momentary: borrowing || momentary, filter: filter, bookmark: bookmark)
+        if borrowing { bookmarkPeek = review }
+        else { annotationReview = review }
+    }
+
+    func stepReview(by delta: Int) {
+        guard regionDraft == nil else { return }
+        let items = reviewItems
+        guard let index = reviewIndex, items.indices.contains(index + delta) else { return }
+        if bookmarkPeek != nil { bookmarkPeek?.id = items[index + delta].id }
+        else { regularReview?.id = items[index + delta].id }
+    }
+
+    func releaseBookmark(_ trigger: BookmarkContext.Trigger) {
+        if bookmarkPeek?.bookmark?.trigger == trigger { bookmarkPeek = nil }
+    }
+
+    func endReview(momentaryOnly: Bool = false) {
+        if momentaryOnly, bookmarkPeek != nil { bookmarkPeek = nil; return }
+        if !momentaryOnly || annotationReview?.momentary == true { annotationReview = nil }
+    }
     /// Active hover translation preview anchored to a highlighted span in the PDF view.
     private(set) var highlightPreview: HighlightPreviewState?
     @ObservationIgnored private let highlightHoverDebouncer = TrailingDebouncer()
@@ -359,6 +601,7 @@ final class DocumentSession {
          documentParser: @escaping @Sendable (URL) -> ParsedDocument? = { ParsedDocument.parse(url: $0) }) {
         self.documentRepository = documentRepository
         self.annotationRepository = annotationRepository
+        self.recall = RecallLibrary(repository: annotationRepository)
         self.translationRepository = translationRepository
         self.readerSettings = readerSettings
         self.didOpenDocument = didOpenDocument
@@ -378,7 +621,36 @@ final class DocumentSession {
         DocumentOpener.presentOpenPanel(preferring: self)
     }
 
+    func applyRecallStar(_ entry: RecallEntry, value: Bool) {
+        guard documentId == entry.source.id,
+              let index = highlights.firstIndex(where: { $0.id == entry.item.id }) else { return }
+        highlights[index].isImportant = value
+        if importanceChange?.groupID == entry.item.id { importanceChange = nil }
+    }
+
+    func requestRecallJump(_ entry: RecallEntry) {
+        guard requestedURL == entry.source.url.standardizedFileURL else { return }
+        pendingRecall = (entry.source.id, entry.item.id)
+        applyRecallJumpIfReady()
+    }
+
+    private func applyRecallJumpIfReady() {
+        guard let target = pendingRecall, annotationsReady, !needsBridgeRestore,
+              let pdfView, pdfView.document === document, pdfView.hasUsableSize else { return }
+        pendingRecall = nil
+        guard documentId == target.documentID,
+              let item = highlights.first(where: { $0.id == target.groupID }) else {
+            notices.post(.transient("这处标注已不在原文中"))
+            return
+        }
+        if isOverviewGridActive { closeOverviewStateOnly() }
+        jumpToHighlight(item)
+    }
+
     func openDocument(url: URL) {
+        setReadingOrigin(nil)
+        recallOrigin = nil
+        pendingRecall = nil
         loadError = nil
         pendingLockedDocument = nil
         lockedDocumentPrompt = nil
@@ -504,11 +776,19 @@ final class DocumentSession {
     /// far (the URL-matched record). Runs before hashing / DB upsert so first render never waits
     /// on a full-file read.
     private func presentDocument(_ parsed: ParsedDocument, url: URL, provisional: DocumentRecord?) {
+        if pendingRecall != nil, let id = recall.previewID {
+            if recall.isPresented { recall.returnID = id }
+            else { recall.shelfReturnPath = url.standardizedFileURL.path }
+        }
+        recall.previewID = nil
+        resetRegionState()
         let doc = parsed.document
         fileURL = url
         openingURL = nil
         document = doc
         documentId = nil // unknown until the hash confirms identity
+        pageControlsVisible = false
+        pageEntryRequested = false
         isLikelyScanned = parsed.isLikelyScanned
         scannedHintDismissed = false
         pageCount = doc.pageCount
@@ -525,6 +805,8 @@ final class DocumentSession {
             .map(\.element)
         annotationsReady = false
         highlights = []
+        insertions.removeAll()
+        importanceWrites.removeAll()
         dismissHighlightPreview()
         annotationService = AnnotationService(document: doc)
         let newReferenceIndex = ReferenceIndex(document: doc)
@@ -643,14 +925,20 @@ final class DocumentSession {
                 highlights = resolvedHighlights
                 annotationsReady = true
                 notices.resolve(.preparingAnnotations)
+                applyRecallJumpIfReady()
             } catch {
                 guard openGeneration == generation, document === doc else { return }
-                notices.post(.persistent("无法恢复已保存的高亮：\(error.localizedDescription)"))
+                notices.post(.persistent("无法恢复已保存的标注：\(error.localizedDescription)"))
             }
         }
     }
 
     func closeDocument() {
+        endRecallVisit()
+        setReadingOrigin(nil)
+        recallOrigin = nil
+        pendingRecall = nil
+        resetRegionState()
         isPreviewingOriginal = false
         openTask?.cancel()
         openTask = nil
@@ -658,6 +946,8 @@ final class DocumentSession {
         scrollIdleDebouncer.cancel()
         scaleWarmupDebouncer.cancel()
         isScrollActive = false
+        isViewportScrolling = false
+        isViewportZooming = false
         lastWarmupDirection = .both
         pageWarmup.reset()
         isOverviewGridActive = false
@@ -687,6 +977,8 @@ final class DocumentSession {
         annotationService = nil
         annotationsReady = false
         highlights = []
+        insertions.removeAll()
+        importanceWrites.removeAll()
         dismissHighlightPreview()
         isSearchResultsSidebarHidden = false
         referenceIndexPrepareTask?.cancel()
@@ -717,7 +1009,12 @@ final class DocumentSession {
 
     /// The user took control of the viewport — see `userNavigationRevision`. Called by the bridge
     /// for direct input (scroll, pinch, keyboard, mouse) and by every navigation / zoom command.
-    func noteUserNavigation() {
+    func noteUserNavigation(fromViewport: Bool = false) {
+        // Only direct PDF input dismisses the controls. Clicking next or zoom
+        // also moves the viewport and must leave the next button reachable.
+        if fromViewport && pageControlsVisible { pageControlsVisible = false }
+        pendingRecall = nil
+        if annotationReview != nil { endReview() }
         userNavigationRevision += 1
     }
 
@@ -732,6 +1029,7 @@ final class DocumentSession {
         needsBridgeRestore = false
         pendingLocation = nil
         restoreLocation(location, in: view)
+        applyRecallJumpIfReady()
     }
 
     private func restoreLocation(_ location: ReadingLocation, in view: PDFView) {
@@ -744,7 +1042,7 @@ final class DocumentSession {
     }
 
     func restoreReaderKeyboardFocusIfAppropriate() {
-        guard let pdfView,
+        guard !isVisitingRecall, let pdfView,
               let window = pdfView.window,
               window.isKeyWindow else { return }
 
@@ -1134,6 +1432,10 @@ final class DocumentSession {
     }
 
     private func dismissOverlaysForOverview() {
+        figureReading = nil
+        regionArmed = false
+        regionFeedback = nil
+        endReview()
         referencePreview = nil
         dismissHighlightPreview()
         dismissFigurePreviewIfUnpinned()
@@ -1168,6 +1470,7 @@ final class DocumentSession {
 
     func toggleSearch(open: Bool? = nil) {
         let target = open ?? !isSearchVisible
+        if target { regionArmed = false; endReview() }
         isSearchVisible = target
         if target {
             isSearchResultsSidebarHidden = false
@@ -1208,16 +1511,171 @@ final class DocumentSession {
         handleSelectionChanged(nil)
     }
 
+    // MARK: - Region bookmarks
+
+    struct RegionChange: Identifiable {
+        let id = UUID()
+        let groupID: String
+        let previous: CGRect?
+    }
+
+    var figureReading: FigureReading? {
+        didSet { if oldValue !== figureReading { oldValue?.stop() } }
+    }
+    private(set) var readsNextRegion = false
+    var regionArmed = false {
+        didSet { if !regionArmed { readsNextRegion = false } }
+    }
+    var regionDraft: CGRect?
+    var regionFeedback: RegionChange?
+    private(set) var regionWritePending = false
+
+    var canCaptureRegion: Bool {
+        canInspectRegion && annotationsReady && documentId != nil && documentRepository.isPersistent
+    }
+
+    var canInspectRegion: Bool {
+        hasDocument && !isVisitingRecall && !isOverviewGridActive && annotationReview == nil && !regionWritePending
+    }
+
+    private func resetRegionState() {
+        figureReading = nil
+        regionArmed = false
+        regionDraft = nil
+        regionFeedback = nil
+        regionWritePending = false
+        pdfView?.regionCapture.cancel()
+    }
+
+    func toggleRegionCapture(read: Bool = false) {
+        guard read ? canInspectRegion : canCaptureRegion else { return }
+        let shouldArm = !regionArmed || readsNextRegion != read
+        readsNextRegion = read
+        regionArmed = shouldArm
+        if regionArmed { prepareRegionCapture() }
+        else { pdfView?.regionCapture.cancel() }
+    }
+
+    func prepareRegionCapture() {
+        figureReading = nil
+        regionFeedback = nil
+        importanceChange = nil
+        dismissReferencePreview()
+        dismissHighlightPreview()
+        dismissFigurePreviewIfUnpinned()
+        pdfView?.clearTextSelection()
+        dropSelection()
+        focusReader()
+    }
+
+    func saveRegion(pageIndex: Int, rect: CGRect, label: String? = nil) {
+        regionArmed = false
+        if let highlightBlocker { notices.post(highlightBlocker); return }
+        guard canCaptureRegion, let documentId, let document,
+              (0..<document.pageCount).contains(pageIndex), let page = document.page(at: pageIndex),
+              let clipped = RegionGeometry.clipped(rect, to: page.bounds(for: .cropBox)),
+              let bounds = try? AnnotationRectCoder.encode([clipped]) else { return }
+        if let existing = highlights.first(where: { $0.isRegion && $0.pageIndex == pageIndex && $0.anchorRect == clipped }) {
+            reviewHighlight(existing)
+            return
+        }
+        let id = UUID().uuidString
+        let now = Date()
+        let record = AnnotationRecord(id: id, groupId: id, documentId: documentId, pageIndex: pageIndex,
+                                      annotationType: "region", boundsJSON: bounds, noteContent: label,
+                                      createdAt: now, updatedAt: now)
+        writeRegion { repository in
+            try await repository.insertAll([record])
+        } commit: { session in
+            session.highlights = HighlightItem.sortInReadingOrder(session.highlights + HighlightItem.buildList(from: [record]))
+            session.selectedHighlightID = id
+            session.signalBookmarkSave(id)
+            session.regionFeedback = RegionChange(groupID: id, previous: nil)
+        }
+    }
+
+    func editRegion(id: String) {
+        guard !regionWritePending, let item = highlights.first(where: { $0.id == id && $0.isRegion }) else { return }
+        if annotationReview?.id != id || annotationReview?.momentary == true {
+            reviewHighlight(item)
+        } else {
+            regionFeedback = nil
+        }
+        regionDraft = item.anchorRect
+    }
+
+    func finishRegionEdit() {
+        guard let id = annotationReview?.id, let rect = regionDraft else { return }
+        resizeRegion(id: id, rect: rect, undoing: false)
+    }
+
+    func undoRegion() {
+        guard let change = regionFeedback, !regionWritePending else { return }
+        regionFeedback = nil
+        if let previous = change.previous {
+            resizeRegion(id: change.groupID, rect: previous, undoing: true)
+        } else {
+            deleteAnnotation(groupId: change.groupID)
+        }
+    }
+
+    private func resizeRegion(id: String, rect: CGRect, undoing: Bool) {
+        guard !regionWritePending, let documentId,
+              let item = highlights.first(where: { $0.id == id && $0.isRegion }), let old = item.anchorRect,
+              let page = document?.page(at: item.pageIndex),
+              let clipped = RegionGeometry.clipped(rect, to: page.bounds(for: .cropBox)) else { return }
+        if old == clipped { regionDraft = nil; return }
+        writeRegion { repository in
+            try await repository.resizeRegion(documentId: documentId, groupId: id, rect: clipped)
+        } commit: { session in
+            guard let index = session.highlights.firstIndex(where: { $0.id == id }) else { return }
+            session.highlights[index].anchorRect = clipped
+            session.highlights = HighlightItem.sortInReadingOrder(session.highlights)
+            if session.annotationReview?.id == id { session.regionDraft = nil }
+            session.regionFeedback = undoing ? nil : RegionChange(groupID: id, previous: old)
+        }
+    }
+
+    private func writeRegion(_ write: @escaping @MainActor (AnnotationRepository) async throws -> Void,
+                             commit: @escaping @MainActor (DocumentSession) -> Void) {
+        let source = document
+        let repository = annotationRepository
+        regionWritePending = true
+        Task { [weak self] in
+            defer {
+                if self?.document === source { self?.regionWritePending = false }
+            }
+            do {
+                try await write(repository)
+                guard let self, self.document === source else { return }
+                self.importanceChange = nil
+                commit(self)
+            } catch {
+                guard let self, self.document === source else { return }
+                self.notices.post(.transient("区域未能保存，请重试"))
+            }
+        }
+    }
+
     // MARK: - Annotation
 
     /// Highlight the current selection. No-op if there's no selection or no document record.
     /// When the auto-translate-on-highlight setting is on, also kicks off a translation and
     /// writes the resulting translation row id back onto the annotation when the request lands.
     func highlightSelection() {
+        saveTextSelection(.highlight)
+    }
+
+    func markSelection() {
+        saveTextSelection(.mark)
+    }
+
+    private func saveTextSelection(_ style: TextAnnotationStyle) {
+        let action = style == .mark ? "标记" : "高亮"
         // An oversized selection (⌘A…) would become one annotation per line — refuse it up front,
         // before any blocker notice, with the reason the user can act on.
         if isSelectionTooLong {
-            notices.post(.transient(SelectionLimits.tooLongMessage(for: "高亮")))
+            notices.post(.transient(SelectionLimits.tooLongMessage(for: action)))
             return
         }
         guard canHighlight, let snapshot = selection,
@@ -1228,23 +1686,42 @@ final class DocumentSession {
             return
         }
 
-        let records = service.createHighlight(snapshot: snapshot, documentId: documentId)
-        guard let groupId = records.first?.groupId, !records.isEmpty else { return }
+        let records = service.createTextAnnotation(snapshot: snapshot, documentId: documentId, style: style)
+        guard let item = HighlightItem.buildList(from: records).first else { return }
+        let groupId = item.groupId
+
+        // Re-selecting the same uncoloured passage should find the original
+        // bookmark, including its importance, without creating another copy.
+        if style == .mark, let existing = highlights.first(where: {
+               $0.isTextMark && $0.pageIndex == item.pageIndex && $0.selectedText == item.selectedText &&
+               $0.markLines == item.markLines
+           }) {
+            selectedHighlightID = existing.id
+            signalBookmarkSave(existing.id)
+            pdfView?.clearTextSelection()
+            handleSelectionChanged(nil)
+            return
+        }
 
         // Optimistically add the logical highlight to the sidebar list so it updates immediately;
         // rolled back if persistence fails.
-        if let createdItem = HighlightItem.buildList(from: records).first {
-            highlights = HighlightItem.sortInReadingOrder(highlights + [createdItem])
-        }
+        highlights = HighlightItem.sortInReadingOrder(highlights + [item])
+        selectedHighlightID = item.id
 
         let generation = openGeneration
         let repository = annotationRepository
         let translationRepo = translationRepository
         let cleaned = TextCleaner.clean(snapshot.rawText)
-        let shouldAutoTranslate = readerSettings.autoTranslateOnHighlight
+        let shouldAutoTranslate = style == .highlight && readerSettings.autoTranslateOnHighlight
+        let insert = Task { try await repository.insertAll(records) }
+        insertions[groupId] = insert
         Task { [weak self, service] in
+            defer { self?.insertions[groupId] = nil }
             do {
-                try await repository.insertAll(records)
+                try await insert.value
+                if let self, self.openGeneration == generation, self.selectedHighlightID == groupId {
+                    self.signalBookmarkSave(groupId)
+                }
                 // If auto-translate-on-highlight is off, still bind any existing cached
                 // translation for the same cleaned text (the common "translate first, then
                 // highlight" workflow) so hovering the highlight works out of the box.
@@ -1258,11 +1735,11 @@ final class DocumentSession {
                 }
             } catch {
                 // Roll back the runtime annotations so DB and UI stay consistent (§5.4).
-                service.removeRuntimeAnnotations(groupId: groupId)
+                if style == .highlight { service.removeRuntimeAnnotations(groupId: groupId) }
                 guard let self, self.openGeneration == generation else { return }
                 self.highlights.removeAll { $0.groupId == groupId }
                 self.logger.error("Failed to persist annotation: \(error.localizedDescription, privacy: .public)")
-                self.notices.post(.transient("无法保存高亮：\(error.localizedDescription)"))
+                self.notices.post(.transient("无法保存\(action)：\(error.localizedDescription)"))
             }
         }
 
@@ -1287,9 +1764,9 @@ final class DocumentSession {
             }
         }
 
-        // Drop the selection so the user gets visual confirmation that the highlight committed.
+        // Clear the blue selection and cancel any pending selection auto-action.
         pdfView?.clearTextSelection()
-        selection = nil
+        handleSelectionChanged(nil)
     }
 
     /// Resolve translations for restored annotations: explicit `translation_id` first, falling
@@ -1301,7 +1778,7 @@ final class DocumentSession {
 
         // Group records once to collect cleaned source texts that still need a fallback lookup.
         let preliminary = HighlightItem.buildList(from: records, translationsById: byId)
-        let missingTexts = preliminary.filter { !$0.hasTranslation }.map(\.cleanedText)
+        let missingTexts = preliminary.filter { !$0.isRegion && !$0.hasTranslation }.map(\.cleanedText)
         let byText = (try? await translationRepository.findLatest(bySourceTexts: missingTexts)) ?? [:]
         return HighlightItem.buildList(
             from: records,
@@ -1322,6 +1799,8 @@ final class DocumentSession {
     /// Jump to a highlight in the sidebar, landing on its first line rect when available and
     /// recording Smart Jump history so ⌘[ returns to where the user was reading.
     func jumpToHighlight(_ item: HighlightItem) {
+        endReview()
+        selectedHighlightID = item.id
         guard let document,
               item.pageIndex >= 0,
               item.pageIndex < document.pageCount,
@@ -1684,7 +2163,7 @@ final class DocumentSession {
         translation.translate(snapshot: snapshot, documentId: documentId) { [weak self] saved in
             guard let self, self.openGeneration == generation, !cleaned.isEmpty else { return }
             let matchingGroups = self.highlights
-                .filter { $0.pageIndex == pageIndex && $0.cleanedText == cleaned }
+                .filter { !$0.isRegion && $0.pageIndex == pageIndex && $0.cleanedText == cleaned }
                 .map(\.groupId)
             for groupId in matchingGroups {
                 self.applyBoundTranslation(saved, toGroupId: groupId)
@@ -1771,16 +2250,25 @@ final class DocumentSession {
         return window.convertToScreen(inWindow)
     }
 
-    /// Screen-space x where the selection starts (its first line's leading edge). The floating
-    /// card aligns to it rather than centering on the whole selection, which for a full-width
-    /// selection put the card mid-page, away from where the drag began or ended.
-    func selectionStartScreenX() -> CGFloat? {
-        guard let snapshot = selection,
-              let first = snapshot.lineRects.first,
-              let pdfView,
-              let window = pdfView.window else { return nil }
-        let inView = pdfView.convert(first, from: snapshot.page)
-        return window.convertToScreen(pdfView.convert(inView, to: nil)).minX
+    /// Center on the line closest to the menu, even when a drag spans pages.
+    func selectionPanelAnchor() -> SelectionPanelAnchor? {
+        guard let snapshot = selection, let first = snapshot.pages.first, let last = snapshot.pages.last,
+              let firstLine = first.lineRects.first, let lastLine = last.lineRects.last,
+              let pdfView, let window = pdfView.window else { return nil }
+        func screenRect(_ rect: CGRect, on page: PDFPage) -> CGRect {
+            let inView = pdfView.convert(rect, from: page)
+            return window.convertToScreen(pdfView.convert(inView, to: nil))
+        }
+
+        var bounds = CGRect.null
+        for page in snapshot.pages {
+            let area = page.lineRects.reduce(CGRect.null) { $0.union($1) }
+            if !area.isEmpty { bounds = bounds.union(screenRect(area, on: page.page)) }
+        }
+        guard !bounds.isEmpty else { return nil }
+        return SelectionPanelAnchor(bounds: bounds,
+                                    firstLineMidX: screenRect(firstLine, on: first.page).midX,
+                                    lastLineMidX: screenRect(lastLine, on: last.page).midX)
     }
 
     /// The PDF view's frame in screen coordinates, used to decide whether an anchored panel's
@@ -1793,12 +2281,15 @@ final class DocumentSession {
 
     func deleteAnnotation(groupId: String) {
         guard let service = annotationService else { return }
+        let item = highlights.first { $0.id == groupId }
+        let insertion = insertions[groupId]
         let repository = annotationRepository
         let generation = openGeneration
         Task { [weak self, service] in
             do {
+                try await insertion?.value
                 try await repository.delete(groupId: groupId)
-                service.removeRuntimeAnnotations(groupId: groupId)
+                if item?.isRegion != true && item?.isTextMark != true { service.removeRuntimeAnnotations(groupId: groupId) }
                 guard let self, self.openGeneration == generation else { return }
                 self.highlights.removeAll { $0.groupId == groupId }
                 if self.highlightPreview?.item.groupId == groupId {
@@ -1806,7 +2297,9 @@ final class DocumentSession {
                 }
             } catch {
                 guard let self, self.openGeneration == generation else { return }
-                self.notices.post(.transient("无法删除高亮，原标注已保留：\(error.localizedDescription)"))
+                let message = item?.isRegion == true ? "无法移除区域，原收藏已保留" :
+                    (item?.isTextMark == true ? "无法移除标记，原标注已保留" : "无法删除高亮，原标注已保留：\(error.localizedDescription)")
+                self.notices.post(.transient(message))
             }
         }
     }
@@ -1822,7 +2315,7 @@ final class DocumentSession {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(text, forType: .string)
             } catch {
-                self?.notices.post(.transient("无法读取高亮原文：\(error.localizedDescription)"))
+                self?.notices.post(.transient("无法读取标注原文：\(error.localizedDescription)"))
             }
         }
     }

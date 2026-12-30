@@ -1,25 +1,47 @@
 import SwiftUI
 
+extension ReaderLayoutSelection {
+    var displayLabel: String {
+        switch self {
+        case .singlePageContinuous: "单页"
+        case .twoUpContinuous: "双页"
+        case .multiColumn: "总览"
+        }
+    }
+
+    var displayIcon: String {
+        switch self {
+        case .singlePageContinuous: "doc.text"
+        case .twoUpContinuous: "rectangle.split.2x1"
+        case .multiColumn: "square.grid.3x3"
+        }
+    }
+}
+
 struct ReadingThemeButton: View {
     let session: DocumentSession
     @State private var presented = false
 
     var body: some View {
         let theme = session.readerSettings.readingTheme
+        let layout = session.layoutSelection
         Button {
             presented.toggle()
         } label: {
-            Image(systemName: "circle.lefthalf.filled")
-                .foregroundStyle(theme == .original ? Color.primary : .accentColor)
+            HStack(spacing: 4) {
+                Image(systemName: layout.displayIcon).frame(width: 17)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            }
+            .foregroundStyle(presented || theme != .original ? BookmarkInk.accent : Color.primary)
         }
-        .accessibilityLabel("阅读主题")
-        .accessibilityValue(theme.label)
-        .help("阅读主题（\(theme.label)）")
+        .accessibilityLabel("阅读显示")
+        .accessibilityValue("\(layout.displayLabel)，\(theme.label)，页边书签\(session.readerSettings.bookmarkVisibility.label)")
+        .help("阅读显示（页面布局、页边书签和阅读主题）")
         .popover(isPresented: $presented, arrowEdge: .bottom) {
             ReadingThemePanel(session: session)
         }
-        .onChange(of: session.hasDocument) { _, loaded in
-            if !loaded { presented = false }
+        .onChange(of: session.hasDocument && !session.isVisitingRecall) { _, reading in
+            if !reading { presented = false }
         }
     }
 }
@@ -28,9 +50,33 @@ struct ReadingThemePanel: View {
     @Bindable var session: DocumentSession
 
     var body: some View {
-        let settings = session.readerSettings
+        @Bindable var settings = session.readerSettings
         let appearance = settings.pageAppearance
         VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Text("页面布局").fontWeight(.semibold)
+                Spacer(minLength: 0)
+                Picker("页面布局", selection: $session.layoutSelection) {
+                    ForEach([ReaderLayoutSelection.singlePageContinuous, .twoUpContinuous, .multiColumn], id: \.self) { layout in
+                        Text(layout.displayLabel).tag(layout)
+                    }
+                }
+                .labelsHidden().pickerStyle(.segmented).fixedSize()
+                .help("切换单页连续、双页连续或多栏总览")
+            }
+            HStack(spacing: 10) {
+                Text("页边书签").fontWeight(.semibold)
+                Spacer(minLength: 0)
+                Picker("页边书签", selection: $settings.bookmarkVisibility) {
+                    ForEach(BookmarkVisibility.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+                .labelsHidden().pickerStyle(.segmented).fixedSize()
+                .help("静止时保留细痕或完全隐去。移近右侧书口展开，按 B 浏览本篇标注")
+                .accessibilityHint("移近右侧书口展开，按 B 浏览本篇标注")
+            }
+            Divider()
             HStack {
                 Text("阅读主题").fontWeight(.semibold)
                 Spacer()
@@ -93,14 +139,14 @@ struct ReadingThemePanel: View {
                         RoundedRectangle(cornerRadius: 8).strokeBorder(.primary.opacity(0.14))
                         if selected {
                             RoundedRectangle(cornerRadius: 11)
-                                .stroke(Color.accentColor, lineWidth: 2)
+                                .stroke(BookmarkInk.accent, lineWidth: 1.5)
                                 .padding(-3)
                         }
                     }
                 Text(theme.label)
                     .font(.callout)
                     .fontWeight(selected ? .semibold : .regular)
-                    .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                    .foregroundStyle(selected ? BookmarkInk.accent : Color.primary)
             }
             .contentShape(Rectangle())
         }

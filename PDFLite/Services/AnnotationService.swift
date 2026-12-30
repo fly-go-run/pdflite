@@ -2,6 +2,10 @@ import AppKit
 import Foundation
 import PDFKit
 
+enum TextAnnotationStyle: String {
+    case mark, highlight
+}
+
 /// Owns runtime PDFAnnotation ↔ persisted record mapping for a single open document.
 /// One AnnotationService instance per DocumentSession.
 @MainActor
@@ -39,7 +43,7 @@ final class AnnotationService {
     func restore(records: [AnnotationRecord]) {
         guard let document else { return }
 
-        for record in records {
+        for record in records where record.annotationType == "highlight" {
             guard record.pageIndex >= 0, record.pageIndex < document.pageCount,
                   let page = document.page(at: record.pageIndex) else { continue }
 
@@ -60,23 +64,26 @@ final class AnnotationService {
     /// the snapshot is oversized — see `isWithinHighlightLimits` — the same "nothing created"
     /// answer callers already handle for an empty snapshot.
     func createHighlight(snapshot: SelectionSnapshot, documentId: Int64) -> [AnnotationRecord] {
+        createTextAnnotation(snapshot: snapshot, documentId: documentId, style: .highlight)
+    }
+
+    /// Both text actions store the same page anchors. A mark lives entirely in
+    /// the library, so it never creates a PDFKit annotation or a hover target.
+    func createTextAnnotation(snapshot: SelectionSnapshot, documentId: Int64,
+                              style: TextAnnotationStyle) -> [AnnotationRecord] {
         guard Self.isWithinHighlightLimits(snapshot) else { return [] }
         let groupId = UUID().uuidString
         let now = Date()
         var records: [AnnotationRecord] = []
 
         for pageSelection in snapshot.pages {
-            // Add per-line annotations to the page; each carries `userName` keyed by groupId so a
-            // click on any of them resolves to the same logical highlight.
-            for rect in pageSelection.lineRects {
-                let annotation = makeHighlight(
-                    bounds: rect,
-                    hex: Self.defaultHighlightHex,
-                    groupId: groupId
-                )
-                pageSelection.page.addAnnotation(annotation)
+            if style == .highlight {
+                for rect in pageSelection.lineRects {
+                    let annotation = makeHighlight(bounds: rect, hex: Self.defaultHighlightHex, groupId: groupId)
+                    pageSelection.page.addAnnotation(annotation)
+                }
+                groupPageIndexes[groupId, default: []].insert(pageSelection.pageIndex)
             }
-            groupPageIndexes[groupId, default: []].insert(pageSelection.pageIndex)
 
             let boundsJSON = (try? AnnotationRectCoder.encode(pageSelection.lineRects)) ?? "[]"
             // Record's `selected_text` only carries this page's portion of the original text. The
@@ -88,9 +95,9 @@ final class AnnotationService {
                 groupId: groupId,
                 documentId: documentId,
                 pageIndex: pageSelection.pageIndex,
-                annotationType: "highlight",
+                annotationType: style.rawValue,
                 boundsJSON: boundsJSON,
-                color: Self.defaultHighlightHex,
+                color: style == .highlight ? Self.defaultHighlightHex : nil,
                 selectedText: pageText,
                 noteContent: nil,
                 translationId: nil,

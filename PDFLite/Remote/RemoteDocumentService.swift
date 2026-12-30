@@ -121,9 +121,9 @@ enum RemoteDocumentLibrary {
         guard !title.isEmpty else { return nil }
 
         // A title that is really a file name, an identifier or a URL says nothing about the paper.
+        if title.wholeMatch(of: #/(?i).+\.(pdf|tex|dvi|docx?|pptx?|html?|ps)/#) != nil { return nil }
         let noSpaces = !title.contains(where: \.isWhitespace)
         if noSpaces {
-            if title.wholeMatch(of: #/(?i)[^\s]+\.(pdf|tex|dvi|docx?|html?|ps)/#) != nil { return nil }
             if title.allSatisfy({ $0.isHexDigit || ".-_:".contains($0) || $0 == "v" || $0 == "V" }) { return nil }
         }
         if RemoteDocumentURL.parse(title)?.arxivID != nil { return nil }

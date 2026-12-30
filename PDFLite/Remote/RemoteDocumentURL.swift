@@ -204,17 +204,25 @@ enum RemoteDocumentURL: Equatable {
         return url
     }
 
-    /// huggingface.co/papers/<id> and alphaxiv.org/{abs,overview}/<id> are pages *about* an
-    /// arXiv paper; the id is right in the path.
+    /// huggingface.co/papers/<id>, alphaxiv.org/{abs,overview,pdf}/<id>, and
+    /// doi.org/10.48550/arXiv.<id> are pages *about* an arXiv paper; the id is right in the path.
     private static func arxivID(fromMirrorURL url: URL) -> String? {
         guard var host = url.host?.lowercased() else { return nil }
         if host.hasPrefix("www.") { host.removeFirst(4) }
         let parts = url.path.split(separator: "/").map(String.init)
-        guard parts.count == 2 else { return nil }
         switch host {
-        case "huggingface.co" where parts[0] == "papers",
-             "alphaxiv.org" where ["abs", "overview"].contains(parts[0]):
+        case "huggingface.co" where parts.count == 2 && parts[0] == "papers":
             return isValidArxivID(parts[1]) ? parts[1] : nil
+        case "alphaxiv.org" where parts.count >= 2 && ["abs", "overview", "pdf"].contains(parts[0].lowercased()):
+            var id = parts.dropFirst().joined(separator: "/")
+            if id.lowercased().hasSuffix(".pdf") {
+                id = String(id.dropLast(4))
+            }
+            return isValidArxivID(id) ? id : nil
+        case "doi.org", "dx.doi.org":
+            guard parts.count >= 2, parts[0] == "10.48550" else { return nil }
+            let rest = parts.dropFirst().joined(separator: "/")
+            return parseArxivDOISuffix(rest)
         default:
             return nil
         }
@@ -230,11 +238,24 @@ enum RemoteDocumentURL: Equatable {
 
     private static func parseBareArxivID(_ text: String) -> String? {
         var candidate = text
+        if candidate.lowercased().hasPrefix("doi:") {
+            candidate = String(candidate.dropFirst("doi:".count))
+                .trimmingCharacters(in: .whitespaces)
+        }
+        if candidate.lowercased().hasPrefix("10.48550/") {
+            return parseArxivDOISuffix(String(candidate.dropFirst("10.48550/".count)))
+        }
         if candidate.lowercased().hasPrefix("arxiv:") {
             candidate = String(candidate.dropFirst("arxiv:".count))
                 .trimmingCharacters(in: .whitespaces)
         }
         return isValidArxivID(candidate) ? candidate : nil
+    }
+
+    private static func parseArxivDOISuffix(_ suffix: String) -> String? {
+        guard suffix.lowercased().hasPrefix("arxiv.") else { return nil }
+        let id = String(suffix.dropFirst("arxiv.".count))
+        return isValidArxivID(id) ? id : nil
     }
 
     private static func arxivID(fromPath path: String) -> String? {
@@ -252,9 +273,10 @@ enum RemoteDocumentURL: Equatable {
     }
 
     private static func isValidArxivID(_ id: String) -> Bool {
-        // New style: 2510.26692 / 2510.26692v3. Old style: cs.CL/0301012 / math.GT/0309136v2.
-        let newStyle = #/^\d{4}\.\d{4,5}(v\d+)?$/#
-        let oldStyle = #/^[a-zA-Z][a-zA-Z.-]*/\d{7}(v\d+)?$/#
+        // New style: yymm.number (month 01–12), e.g. 2510.26692 / 2510.26692v3.
+        // Old style: cs.CL/0301012 / math.GT/0309136v2.
+        let newStyle = #/^\d{2}(?:0[1-9]|1[0-2])\.\d{4,5}(?:[vV]\d+)?$/#
+        let oldStyle = #/^[a-zA-Z][a-zA-Z.-]*/\d{7}(?:[vV]\d+)?$/#
         return id.wholeMatch(of: newStyle) != nil || id.wholeMatch(of: oldStyle) != nil
     }
 }

@@ -3,7 +3,9 @@ import UniformTypeIdentifiers
 
 struct EmptyDocumentView: View {
     @Bindable var session: DocumentSession
-    @State private var recentFiles = RecentFilesService.shared
+    var recentFiles = RecentFilesService.shared
+    @AppStorage("ShelfShowsExcerpts") private var showsExcerpts = false
+    @State private var marksByPath: [String: [RecallEntry]] = [:]
     @State private var progressByPath: [String: DocumentRepository.ReadingProgress] = [:]
     @State private var isDropTargeted = false
     /// True once an open has been running longer than `openingIndicatorDelay`. Quick opens finish
@@ -14,7 +16,7 @@ struct EmptyDocumentView: View {
     /// Opens that finish within this window (the common case) show no loading state at all.
     private static let openingIndicatorDelay: Duration = .milliseconds(150)
 
-    var body: some View {
+    private var shelf: some View {
         ScrollView {
             // The big empty state is for a first launch only. Once there is a shelf, it would
             // open the window with "没有打开的 PDF" above the user's own papers; the open
@@ -29,6 +31,35 @@ struct EmptyDocumentView: View {
             .padding(.horizontal, 40)
             .padding(.vertical, 36)
             .frame(maxWidth: .infinity)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if session.recall.isPresented {
+                RecallShelf(session: session, library: session.recall)
+            } else {
+                ScrollViewReader { proxy in
+                    shelf.task {
+                        guard let path = session.recall.shelfReturnPath else { return }
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo(path, anchor: .center)
+                        session.recall.shelfReturnPath = nil
+                    }
+                }
+                .accessibilityHidden(session.recall.previewID != nil)
+                .allowsHitTesting(session.recall.previewID == nil)
+                .overlay { shelfPreview }
+                .alert("书架", isPresented: Binding(get: { session.recall.failure != nil },
+                                                set: { if !$0 { session.recall.failure = nil } })) {
+                    Button("好") { session.recall.failure = nil }
+                } message: { Text(session.recall.failure ?? "") }
+                .task(id: showsExcerpts ? recentFiles.recentFiles.map(\.id) : []) {
+                    await observeShelf()
+                }
+                .onDisappear { Task { await session.recall.files.releaseThumbnail() } }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
@@ -86,9 +117,47 @@ struct EmptyDocumentView: View {
             progressByPath = [:]
             return
         }
-        let fetched = (try? await DocumentRepository.shared.readingProgress(forURLs: urls)) ?? [:]
+        let fetched = (try? await session.documentRepository.readingProgress(forURLs: urls)) ?? [:]
         guard !Task.isCancelled else { return }
         progressByPath = fetched
+    }
+
+    private var previewRows: [RecallEntry] {
+        guard let id = session.recall.previewID,
+              let entries = marksByPath.values.first(where: { $0.contains { $0.id == id } }) else { return [] }
+        return RecallSection.sections(entries, byPaper: true, query: "", filter: .all).first?.entries ?? []
+    }
+
+    @ViewBuilder private var shelfPreview: some View {
+        let entries = previewRows
+        if let index = entries.firstIndex(where: { $0.id == session.recall.previewID }) {
+            RecallPreview(session: session, library: session.recall, entries: entries, index: index)
+                .id(entries[index].id)
+                .background(Color(nsColor: .windowBackgroundColor))
+        }
+    }
+
+    private func observeShelf() async {
+        let paths = recentFiles.recentFiles.map(\.id)
+        guard showsExcerpts, !paths.isEmpty else {
+            marksByPath = [:]
+            session.recall.previewID = nil
+            return
+        }
+        do {
+            for try await entries in session.recall.repository.recallChanges(recentPaths: paths) {
+                guard !Task.isCancelled else { return }
+                marksByPath = Dictionary(grouping: entries, by: \.source.path)
+                if let id = session.recall.previewID, !entries.contains(where: { $0.id == id }) {
+                    session.recall.previewID = nil
+                }
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            marksByPath = [:]
+            session.recall.previewID = nil
+            session.recall.failure = "无法读取标注，请打开回顾重试。"
+        }
     }
 
     /// Reduce Motion: flip the state without the fade.
@@ -141,6 +210,7 @@ struct EmptyDocumentView: View {
                     RemoteOpenPanelController.shared.show()
                 }
                 .controlSize(.large)
+                recallButton.controlSize(.large)
             }
             Text("或将 PDF 文件 / arXiv 链接拖到此处")
                 .font(.caption)
@@ -149,12 +219,28 @@ struct EmptyDocumentView: View {
         .padding(.top, 12)
     }
 
+    private var recallButton: some View {
+        Button {
+            session.recall.isPresented = true
+        } label: {
+            Label("回顾", systemImage: "bookmark")
+        }
+        .help("回顾所有论文的高亮与区域收藏")
+    }
+
     private var bookshelf: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 8) {
                 Text("最近阅读")
                     .font(.title3.weight(.semibold))
+                recallButton
                 Spacer()
+                Picker("书架布局", selection: $showsExcerpts) {
+                    Image(systemName: "square.grid.2x2").accessibilityLabel("封面").tag(false).help("封面")
+                    Image(systemName: "list.bullet.rectangle").accessibilityLabel("最近标注").tag(true).help("最近标注")
+                }
+                .labelsHidden().pickerStyle(.segmented).fixedSize()
+                .accessibilityLabel("书架布局")
                 Button {
                     session.presentOpenPanel()
                 } label: {
@@ -168,24 +254,62 @@ struct EmptyDocumentView: View {
                 }
                 .help("从 URL 打开 (⇧⌘O)")
             }
+            if showsExcerpts {
+                HStack(spacing: 0) {
+                    Text("继续阅读").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("借看最近一处标注").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.callout).foregroundStyle(.secondary)
+            }
             LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 130, maximum: 160), spacing: 24, alignment: .top)],
+                columns: showsExcerpts ? [GridItem(.flexible())] :
+                    [GridItem(.adaptive(minimum: 130, maximum: 160), spacing: 24, alignment: .top)],
                 alignment: .leading,
-                spacing: 28
+                spacing: showsExcerpts ? 5 : 28
             ) {
                 ForEach(recentFiles.recentFiles) { recent in
-                    BookshelfCard(
-                        recent: recent,
-                        progress: progressByPath[recent.id],
-                        isOpeningDocument: session.openingURL != nil,
-                        openAction: { DocumentOpener.requestOpen(url: recent.url, preferring: session) },
-                        removeAction: { recentFiles.remove(recent) }
-                    )
+                    HStack(spacing: 0) {
+                        BookshelfCard(
+                            recent: recent,
+                            progress: progressByPath[recent.id],
+                            compact: showsExcerpts,
+                            isOpeningDocument: session.openingURL != nil,
+                            openAction: { DocumentOpener.requestOpen(url: recent.url, preferring: session) },
+                            removeAction: { recentFiles.remove(recent) }
+                        )
+                        if showsExcerpts {
+                            shelfMark(marksByPath[recent.id]?.first)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .overlay(alignment: .top) { if showsExcerpts { Divider() } }
+                    .id(recent.id)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 8)
+    }
+
+    @ViewBuilder private func shelfMark(_ entry: RecallEntry?) -> some View {
+        if let entry {
+            Button { session.recall.previewID = entry.id } label: {
+                HStack(spacing: 12) {
+                    RecallFragment(library: session.recall, entry: entry, compact: true)
+                        .id(entry.id)
+                    Label(entry.item.pageLabel, systemImage: "bookmark.fill")
+                        .font(.caption).foregroundStyle(BookmarkInk.accent).fixedSize()
+                }
+                .padding(8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!session.canAcceptOpen)
+            .help("借看最近标注，方向键切换本篇其他标注")
+            .accessibilityLabel("借看 \(entry.source.name)，\(entry.item.pageLabel)，\(entry.item.displayText)")
+        } else {
+            Color.clear.frame(height: 1)
+        }
     }
 
     private func handleDrop(providers: [NSItemProvider]) -> Bool {

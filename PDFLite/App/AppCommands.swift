@@ -127,7 +127,7 @@ private struct PrintMenuItem: View {
             session?.printDocument()
         }
         .keyboardShortcut("p", modifiers: .command)
-        .disabled(session?.hasDocument != true)
+        .disabled(session?.hasDocument != true || session?.isVisitingRecall == true)
     }
 }
 
@@ -135,12 +135,14 @@ private struct FindMenuItems: View {
     let session: DocumentSession?
 
     var body: some View {
+        let session = self.session?.isVisitingRecall == true ? nil : self.session
         Divider()
         Button("查找…") {
-            session?.toggleSearch(open: true)
+            if let visit = self.session?.recallVisit { visit.focusSearch.toggle() }
+            else { session?.toggleSearch(open: true) }
         }
         .keyboardShortcut("f", modifiers: .command)
-        .disabled(session?.hasDocument != true)
+        .disabled(self.session?.hasDocument != true || self.session?.recallVisit?.previewID != nil)
 
         Button("查找下一个") {
             session?.search.next()
@@ -162,6 +164,7 @@ private struct ViewMenuItems: View {
 
     var body: some View {
         // Read during body (not in the Binding's `get`) so the checkmark follows the toolbar picker.
+        let session = self.session?.isVisitingRecall == true ? nil : self.session
         let layout = session?.layoutSelection ?? .singlePageContinuous
 
         Divider()
@@ -227,11 +230,21 @@ private struct ToolsMenuItems: View {
     let shortcuts: AppShortcuts
 
     var body: some View {
+        let session = self.session?.isVisitingRecall == true ? nil : self.session
         Button("翻译选区") {
             session?.translateCurrentSelection()
         }
         .keyboardShortcut(shortcuts.value(for: .translateSelection))
         .disabled(session?.hasSelection != true)
+
+        Button("框选读图 (⇧R)") { session?.toggleRegionCapture(read: true) }
+            .disabled(session?.canInspectRegion != true)
+
+        Button("标记选区") {
+            session?.markSelection()
+        }
+        .keyboardShortcut(shortcuts.value(for: .markSelection))
+        .disabled(session?.canHighlight != true)
 
         Button("高亮选区") {
             session?.highlightSelection()
@@ -256,6 +269,13 @@ private struct GoMenuItems: View {
     let shortcuts: AppShortcuts
 
     var body: some View {
+        let session = self.session?.isVisitingRecall == true ? nil : self.session
+        Button(self.session?.isVisitingRecall == true ? "回到阅读" : "跨篇回顾") {
+            self.session?.toggleRecallVisit()
+        }
+        .keyboardShortcut("b", modifiers: [.command, .shift])
+        .disabled(self.session?.canVisitRecall != true && self.session?.isVisitingRecall != true)
+        Divider()
         Button("下一页") { session?.nextPage() }
             .keyboardShortcut(shortcuts.value(for: .nextPage))
             .disabled(session?.canGoNext != true)
@@ -263,6 +283,10 @@ private struct GoMenuItems: View {
         Button("上一页") { session?.previousPage() }
             .keyboardShortcut(shortcuts.value(for: .previousPage))
             .disabled(session?.canGoPrevious != true)
+
+        Button("前往页码…") { session?.pageEntryRequested = true }
+            .keyboardShortcut(shortcuts.value(for: .enterPage))
+            .disabled(session?.canEnterPage != true)
 
         Divider()
 
@@ -289,7 +313,7 @@ private struct GoMenuItems: View {
         // The toolbar house button is this action's only other entry point, and the
         // toolbar is hidden in fullscreen — a menu item must exist so 回到书架 stays
         // reachable there. ⇧⌘H mirrors Safari's Home.
-        Button("回到书架") { session?.closeDocument() }
+        Button(session?.shelfActionTitle ?? "回到书架") { session?.returnToShelf() }
             .keyboardShortcut("h", modifiers: [.command, .shift])
             .disabled(session?.hasDocument != true)
     }

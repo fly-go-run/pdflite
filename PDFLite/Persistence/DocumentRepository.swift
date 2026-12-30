@@ -127,7 +127,7 @@ final class DocumentRepository: Sendable {
         return try await db.writer.read { db in
             let records = try DocumentRecord
                 .filter(paths.contains(Column("file_url")))
-                .order(Column("updated_at").desc)
+                .order(Column("updated_at").desc, Column("id").desc)
                 .fetchAll(db)
             var result: [String: ReadingProgress] = [:]
             result.reserveCapacity(records.count)

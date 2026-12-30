@@ -169,6 +169,7 @@ struct LiveZoomTransformState: Equatable {
 /// `PDFScrollView` consumes them, adding velocity-based trackpad acceleration, zoomed-in scroll
 /// compensation, 120 fps GPU live zoom, Command+scroll zoom, and highlight context menus.
 final class ReaderPDFView: PDFView {
+    let regionCapture = RegionCapture()
     /// How aggressive Cmd+scroll zoom is. 0.0025 → ~1.4x per 100 px of wheel travel.
     var commandScrollZoomSensitivity: CGFloat = 0.0025
     var commandScrollZoomMin: CGFloat = 0.25
@@ -197,6 +198,7 @@ final class ReaderPDFView: PDFView {
     /// resize) look exactly like user scrolling at the notification level, so "the user moved
     /// the view" can only be decided here, at the input.
     var userInteractionHandler: (() -> Void)?
+    weak var floatingBar: NSView?
     /// Fired once the frame goes from unusable (zero — SwiftUI creates the view before sizing
     /// it) to a real size, so work that needs a laid-out viewport can wait for it.
     var sizeBecameUsableHandler: (() -> Void)?
@@ -218,7 +220,12 @@ final class ReaderPDFView: PDFView {
     private var lastCommandZoomAt: ContinuousClock.Instant?
 
     // MARK: - GPU live zoom state (120 fps CoreAnimation transform during active pinch / ⌘+scroll)
-    private var isLiveZoomActive = false
+    var liveZoomChanged: ((Bool) -> Void)?
+    private var isLiveZoomActive = false {
+        didSet {
+            if oldValue != isLiveZoomActive { liveZoomChanged?(isLiveZoomActive) }
+        }
+    }
     private var isPinchGestureActive = false
     private var liveZoomState = LiveZoomTransformState(baseScale: 1.0, initialAnchor: .zero)
     private var liveZoomAnchorPage: PDFPage?
@@ -238,6 +245,7 @@ final class ReaderPDFView: PDFView {
     var isViewportInteractive: Bool = true {
         didSet {
             if !isViewportInteractive {
+                if regionCapture.dragging { regionCapture.cancel() }
                 isPinchGestureActive = false
                 if isLiveZoomActive {
                     commitLiveZoomIfNeeded()
@@ -289,6 +297,7 @@ final class ReaderPDFView: PDFView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         removeViewportEventMonitor()
         guard window != nil else {
             isPinchGestureActive = false
@@ -299,12 +308,20 @@ final class ReaderPDFView: PDFView {
             scrollVelocityTracker.reset()
             return
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(cancelCaptureOnResign),
+                                               name: NSWindow.didResignKeyNotification, object: window)
         viewportEventMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.scrollWheel, .magnify]
+            matching: [.scrollWheel, .magnify, .leftMouseDown, .leftMouseDragged, .leftMouseUp, .keyDown]
         ) { [weak self] event in
             guard let self else { return event }
             return self.interceptViewportEvent(event)
         }
+    }
+
+    @objc private func cancelCaptureOnResign() {
+        regionCapture.editor?.cancelDrag()
+        if regionCapture.dragging { regionCapture.cancel() }
+        regionCapture.session?.regionArmed = false
     }
 
     private nonisolated func removeViewportEventMonitor() {
@@ -317,12 +334,23 @@ final class ReaderPDFView: PDFView {
     /// Intercepts scroll and pinch events targeted at this PDF viewport before `PDFScrollView`
     /// consumes them in the responder chain (`PDFDocumentView -> NSClipView -> PDFScrollView`).
     private func interceptViewportEvent(_ event: NSEvent) -> NSEvent? {
+        guard regionCapture.session?.isVisitingRecall != true else { return event }
+        guard let window, event.window === window, window.attachedSheet == nil else { return event }
+        if event.type == .keyDown {
+            return regionCapture.key(event, in: self) ? nil : event
+        }
+        if regionCapture.editor?.intercept(event) == true { return nil }
+        if event.type == .leftMouseDragged || event.type == .leftMouseUp {
+            guard regionCapture.dragging else { return event }
+            regionCapture.update(in: self, at: convert(event.locationInWindow, from: nil), finish: event.type == .leftMouseUp)
+            return nil
+        }
+        if regionCapture.dragging && (event.type == .scrollWheel || event.type == .magnify) { return nil }
+        if event.type == .leftMouseDown && regionCapture.session?.regionArmed != true &&
+            event.modifierFlags.intersection([.option, .command, .control, .shift]) != .option { return event }
         guard isViewportInteractive,
               !isHiddenOrHasHiddenAncestor,
-              document != nil,
-              let window,
-              event.window === window,
-              window.attachedSheet == nil else {
+              document != nil else {
             return event
         }
 
@@ -332,12 +360,24 @@ final class ReaderPDFView: PDFView {
             return nil
         }
 
+        if event.type == .scrollWheel, handleBarScroll(event, at: event.locationInWindow) {
+            return nil
+        }
+
         guard let hit = window.contentView?.superview?.hitTest(event.locationInWindow),
               hit.isDescendant(of: self) else {
             return event
         }
 
         switch event.type {
+        case .leftMouseDown:
+            guard let source = regionCapture.session,
+                  source.readsNextRegion ? source.canInspectRegion : source.canCaptureRegion else { return event }
+            if isLiveZoomActive { commitLiveZoomIfNeeded() }
+            userInteractionHandler?()
+            clearHighlightHover()
+            regionCapture.begin(in: self, at: convert(event.locationInWindow, from: nil))
+            return nil
         case .magnify:
             handleMagnifyEvent(event)
             return nil
@@ -346,6 +386,17 @@ final class ReaderPDFView: PDFView {
         default:
             return event
         }
+    }
+
+    /// A wheel gesture can start over the floating controls. Keep its first
+    /// delta, including the native NSScrollView path for notched wheels.
+    func handleBarScroll(_ event: NSEvent, at pointInWindow: NSPoint) -> Bool {
+        guard let bar = floatingBar, let window, bar.window === window,
+              !bar.isHiddenOrHasHiddenAncestor, bar.convert(bar.bounds, to: nil).contains(pointInWindow),
+              event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0,
+              let scroll = documentScrollView else { return false }
+        if !handleScrollWheelEvent(event) { scroll.scrollWheel(with: event) }
+        return true
     }
 
     private let pageColorFilter = PageColorFilter()
@@ -743,6 +794,11 @@ final class ReaderPDFView: PDFView {
 
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
+        if regionCapture.session?.regionArmed == true || event.modifierFlags.intersection([.option, .control, .command, .shift]) == .option {
+            NSCursor.crosshair.set()
+            clearHighlightHover()
+            return
+        }
         guard let document, NSEvent.pressedMouseButtons == 0 else {
             clearHighlightHover()
             return

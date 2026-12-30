@@ -203,6 +203,17 @@ enum AppAppearanceSynchronizer {
     }
 }
 
+enum BookmarkVisibility: String, CaseIterable {
+    case trace, hidden
+
+    var label: String {
+        switch self {
+        case .trace: "微痕常驻"
+        case .hidden: "边缘唤醒"
+        }
+    }
+}
+
 /// Per-app reading preferences. Light wrapper over UserDefaults so SwiftUI views can bind to it
 /// directly via @Observable. Toggles persist immediately on set.
 @MainActor
@@ -223,6 +234,7 @@ final class ReaderSettings {
         static let appearanceMode = "pdflite.appearanceMode"
         static let scrollSpeed = "pdflite.scrollSpeed"
         static let inspectorWidth = "pdflite.inspectorWidth"
+        static let bookmarkVisibility = "pdflite.bookmarkVisibility"
     }
 
     var isDarkAppearance = false
@@ -235,6 +247,13 @@ final class ReaderSettings {
     }
 
     var pageAppearance: PageAppearance { themes.appearance(isDark: isDarkAppearance) }
+
+    var bookmarkVisibility: BookmarkVisibility {
+        didSet {
+            guard oldValue != bookmarkVisibility else { return }
+            defaults.set(bookmarkVisibility.rawValue, forKey: Key.bookmarkVisibility)
+        }
+    }
 
     var readingTheme: ReadingTheme {
         get { pageAppearance.theme }
@@ -306,6 +325,8 @@ final class ReaderSettings {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        bookmarkVisibility = defaults.string(forKey: Key.bookmarkVisibility)
+            .flatMap(BookmarkVisibility.init(rawValue:)) ?? .trace
         themes = defaults.data(forKey: Key.themes)
             .flatMap { try? JSONDecoder().decode(ReadingThemePreferences.self, from: $0) }
             ?? ReadingThemePreferences()

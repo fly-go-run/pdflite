@@ -18,9 +18,8 @@ struct ReaderWindowView: View {
         // the document loads in — symptom: a chrome-only window with no toolbar buttons and
         // a stale "PDFLite" title.
         splitView
+            .modifier(ReaderRecallLayer(session: session))
             .toolbar { toolbarContent }
-            // The sidebar can't open on the bookshelf, so its toggle would do nothing there.
-            .toolbar(removing: session.hasDocument ? nil : .sidebarToggle)
             .focusedSceneValue(\.documentSession, session)
             .background(WindowFocusBridge(session: session,
                                           title: session.title,
@@ -48,12 +47,19 @@ struct ReaderWindowView: View {
             }
             .onDisappear {
                 session.flushReadingState()
-                panelController.dismiss()
+                panelController.dismiss(animated: false)
                 refPanel.dismiss()
                 highlightPanel.dismiss()
                 figurePanel.dismiss()
             }
             .onChange(of: session.selectionRevision) { _, _ in refreshPanel() }
+            .onChange(of: session.annotationReview != nil) { _, _ in refreshPanel() }
+            .onChange(of: session.isVisitingRecall) { _, _ in
+                refreshPanel()
+                refreshRefPanel()
+                refreshHighlightPanel()
+                refreshFigurePanel()
+            }
             .onChange(of: session.translation.current) { old, new in
                 handleTranslationChange(old: old, new: new)
             }
@@ -61,7 +67,7 @@ struct ReaderWindowView: View {
             // at the selection's new screen position once scrolling settles.
             .onChange(of: session.isViewportScrolling) { _, scrolling in
                 if scrolling {
-                    panelController.dismiss()
+                    panelController.dismiss(animated: false)
                 } else {
                     refreshPanel()
                 }
@@ -111,11 +117,18 @@ struct ReaderWindowView: View {
     // toolbar update) while the detail column stayed on the bookshelf. Each column is its own
     // View so it owns the observation of `hasDocument`.
     private var splitView: some View {
+        // Disable hits inside the columns, not on the split view. On unified title bars
+        // disabling the split view itself expands PDFKit under the toolbar during recall.
         NavigationSplitView(columnVisibility: $columnVisibility) {
             ReaderSidebarColumn(session: session)
+                .allowsHitTesting(!session.isVisitingRecall)
+                // The sidebar column owns this item. Removing it at the window root leaves
+                // an active toggle above the full-width shelf on a unified toolbar.
+                .toolbar(removing: session.hasDocument && !session.isVisitingRecall ? nil : .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: 180, ideal: 240, max: 420)
         } detail: {
             ReaderDetailColumn(session: session)
+                .allowsHitTesting(!session.isVisitingRecall)
         }
     }
 
@@ -157,6 +170,9 @@ struct ReaderWindowView: View {
     private func wirePanelActions() {
         panelController.onTranslate = {
             session.translateCurrentSelection()
+        }
+        panelController.onMark = {
+            session.markSelection()
         }
         panelController.onHighlight = {
             session.highlightSelection()
@@ -205,6 +221,15 @@ struct ReaderWindowView: View {
     }
 
     private func wireFigurePanelActions() {
+        figurePanel.onInspect = {
+            guard let preview = session.figurePreview, !preview.showsFullPage else { return }
+            session.inspectFigure(pageIndex: preview.content.pageIndex, rect: preview.content.cropRect)
+        }
+        figurePanel.onCollect = {
+            guard let content = session.figurePreview?.content else { return }
+            if session.canCaptureRegion { session.dismissFigurePreview() }
+            session.saveRegion(pageIndex: content.pageIndex, rect: content.cropRect, label: content.reference.canonicalLabel)
+        }
         figurePanel.onJump = {
             session.jumpToFigurePreview()
         }
@@ -241,8 +266,8 @@ struct ReaderWindowView: View {
     }
 
     private func refreshPanel() {
-        guard session.hasSelection,
-              let rect = session.selectionScreenRect() else {
+        guard !session.isViewportScrolling, !session.isVisitingRecall, session.annotationReview == nil,
+              let anchor = session.selectionPanelAnchor() else {
             panelController.dismiss()
             return
         }
@@ -252,24 +277,24 @@ struct ReaderWindowView: View {
         }
         // Selection scrolled out of the viewport → keep the panel hidden instead of clamping it
         // to a screen edge over unrelated content.
-        if let viewport = session.pdfViewScreenFrame(), !viewport.intersects(rect) {
+        let viewport = session.pdfViewScreenFrame()
+        if let viewport, !viewport.intersects(anchor.bounds) {
             panelController.dismiss()
             return
         }
         panelController.present(
-            near: rect,
+            near: anchor,
             translation: session.translationMatchingCurrentSelection,
             figureReference: session.currentFigureReference,
             inspectorOpen: session.isTranslationInspectorVisible,
             selectionTooLong: session.isSelectionTooLong,
-            startX: session.selectionStartScreenX(),
-            viewport: session.pdfViewScreenFrame(),
+            viewport: viewport,
             ownerWindow: session.pdfView?.window
         )
     }
 
     private func refreshRefPanel() {
-        guard let preview = session.referencePreview else {
+        guard !session.isVisitingRecall, let preview = session.referencePreview else {
             refPanel.dismiss()
             return
         }
@@ -281,7 +306,7 @@ struct ReaderWindowView: View {
     }
 
     private func refreshHighlightPanel() {
-        guard let preview = session.highlightPreview else {
+        guard !session.isVisitingRecall, let preview = session.highlightPreview else {
             highlightPanel.dismiss()
             return
         }
@@ -297,7 +322,7 @@ struct ReaderWindowView: View {
     }
 
     private func refreshFigurePanel() {
-        guard let preview = session.figurePreview else {
+        guard !session.isVisitingRecall, let preview = session.figurePreview else {
             figurePanel.dismiss()
             return
         }

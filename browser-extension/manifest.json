@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "PDFLite Opener",
-  "version": "1.1.0",
-  "description": "把当前页面、链接或选中的 arXiv 编号发送给 PDFLite 打开(arXiv 论文一键进阅读器)",
+  "version": "1.2.0",
+  "description": "一键把论文页、PDF、链接或选中的 arXiv 编号/链接发送给 PDFLite 打开或后台入队",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -23,9 +23,15 @@
       "suggested_key": {
         "default": "Alt+Shift+P"
       }
+    },
+    "open-in-background": {
+      "description": "后台加入 PDFLite 队列（不切出浏览器）",
+      "suggested_key": {
+        "default": "Alt+Shift+B"
+      }
     }
   },
-  "permissions": ["contextMenus", "activeTab"],
+  "permissions": ["contextMenus", "activeTab", "scripting"],
   "background": {
     "service_worker": "background.js",
     "type": "module"

@@ -98,10 +98,16 @@ final class RemoteOpenModel {
     }
 
     /// Single entry for every "open this URL" request — panel field, deep link, dropped link.
-    /// Dedup against the library comes first so a hit never waits behind a download.
+    /// Local `file://` PDFs (e.g. a downloaded PDF opened in Chrome) are validated and opened
+    /// straight from disk; remote URLs dedup against the library first so hits never wait.
     @discardableResult
     func submit(raw rawInput: String, title suppliedTitle: String? = nil) -> SubmitOutcome {
         let raw = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let localURL = URL(string: raw), localURL.isFileURL {
+            return submitLocalFile(localURL, raw: raw)
+        }
+
         guard let source = RemoteDocumentURL.parse(raw) else {
             let message = "无法识别这个链接。支持 arXiv 链接 / 论文编号，或指向 PDF 的 http(s) 直链。"
             if isDownloading {
@@ -141,6 +147,31 @@ final class RemoteOpenModel {
 
         run(job)
         return .started
+    }
+
+    private func submitLocalFile(_ fileURL: URL, raw: String) -> SubmitOutcome {
+        let standardized = fileURL.standardizedFileURL
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        let validExt = standardized.pathExtension.lowercased() == "pdf"
+        let exists = fm.fileExists(atPath: standardized.path, isDirectory: &isDirectory)
+            && !isDirectory.boolValue
+            && fm.isReadableFile(atPath: standardized.path)
+        if validExt && exists, (try? RemoteDocumentLibrary.validatePDF(at: standardized)) != nil {
+            inputError = nil
+            logger.info("opening local PDF \(standardized.lastPathComponent, privacy: .public)")
+            openFile(standardized)
+            return .openedExisting
+        }
+
+        let message = "无法打开本地文件：仅支持存在且可读的有效 PDF。"
+        if isDownloading {
+            failures.append("\(standardized.lastPathComponent)：\(message)")
+        } else {
+            input = raw
+            inputError = message
+        }
+        return .invalid
     }
 
     private func run(_ job: Job) {
@@ -228,36 +259,78 @@ final class RemoteOpenPanelController: NSObject, NSWindowDelegate {
     let model = RemoteOpenModel()
     private var panel: NSPanel?
 
-    /// `pdflite://open?url=<encoded>[&title=<encoded>]` — sent by the browser extension /
-    /// bookmarklet. `title` is optional (older links and the bookmarklet omit it) and untrusted.
-    static func parseDeepLink(_ url: URL) -> (target: String, title: String?)? {
+    /// Parsed `pdflite://open` deep link. Supports repeated `url=` query items for batch opening,
+    /// an optional `title=` (applied only to single-URL links), and `background=1` to queue
+    /// downloads without stealing focus from the browser.
+    struct DeepLinkRequest: Equatable {
+        let targets: [String]
+        let title: String?
+        let background: Bool
+
+        var target: String { targets[0] }
+    }
+
+    private static let maxBatchTargets = 20
+
+    /// `pdflite://open?url=<encoded>[&url=<encoded>…][&title=<encoded>][&background=1]` — sent by
+    /// the browser extension / bookmarklet. `title` is optional and untrusted.
+    static func parseDeepLink(_ url: URL) -> DeepLinkRequest? {
         guard url.scheme?.lowercased() == "pdflite",
               url.host?.lowercased() == "open",
-              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
-              let target = items.first(where: { $0.name == "url" })?.value,
-              !target.isEmpty
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
         else { return nil }
-        return (target, items.first(where: { $0.name == "title" })?.value)
+
+        let targets = Array(
+            items
+                .filter { $0.name == "url" }
+                .compactMap(\.value)
+                .filter { !$0.isEmpty }
+                .prefix(maxBatchTargets)
+        )
+        guard !targets.isEmpty else { return nil }
+
+        let title = targets.count == 1
+            ? items.first(where: { $0.name == "title" })?.value
+            : nil
+        let bgValue = items.first(where: { $0.name == "background" })?.value?.lowercased()
+        let background = bgValue == "1" || bgValue == "true"
+        return DeepLinkRequest(targets: targets, title: title, background: background)
     }
 
     /// Delivered through ReaderWindowView.onOpenURL. Reuses the whole "从 URL 打开" pipeline:
     /// dedup, download with progress panel, queueing while busy, arXiv title fetch.
     static func handleDeepLink(_ url: URL) {
         guard let link = parseDeepLink(url) else { return }
-        shared.open(link.target, title: link.title)
+        shared.openBatch(link.targets, title: link.title, background: link.background)
     }
 
     /// Programmatic "open this URL" (deep links, dropped links). Already-downloaded papers open
     /// straight from the library without ever showing the panel; the panel only appears when
     /// there is a download to watch, a queue to see or an error to read.
-    func open(_ raw: String, title: String? = nil) {
-        switch model.submit(raw: raw, title: title) {
-        case .openedExisting:
+    func open(_ raw: String, title: String? = nil, background: Bool = false) {
+        openBatch([raw], title: title, background: background)
+    }
+
+    /// Submits one or more URLs in order. When `background` is true, downloads queue and papers
+    /// land in the reader without stealing focus from the browser.
+    func openBatch(_ targets: [String], title: String? = nil, background: Bool = false) {
+        guard !targets.isEmpty else { return }
+        var needsPanel = false
+        for (index, raw) in targets.enumerated() {
+            let itemTitle = (targets.count == 1 && index == 0) ? title : nil
+            switch model.submit(raw: raw, title: itemTitle) {
+            case .openedExisting:
+                break
+            case .invalid, .started, .queued, .duplicate:
+                needsPanel = true
+            }
+        }
+        if needsPanel {
+            present(activate: !background)
+        } else if !background {
             // The browser is frontmost; the document window was ordered front but the app
             // itself still has to be brought along.
             NSApp.activate(ignoringOtherApps: true)
-        case .invalid, .started, .queued, .duplicate:
-            present()
         }
     }
 
@@ -280,21 +353,27 @@ final class RemoteOpenPanelController: NSObject, NSWindowDelegate {
             }
         }
 
-        present()
+        present(activate: true)
 
         if autoStart, !model.isDownloading {
             model.start()
         }
     }
 
-    private func present() {
+    private func present(activate: Bool = true) {
         let panel = ensurePanel()
         if !panel.isVisible {
             panel.center()
         }
-        // Deep links arrive while the browser is frontmost — bring the panel to the user.
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        if activate {
+            // Deep links arrive while the browser is frontmost — bring the panel to the user.
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+        } else {
+            // Background queueing: make the progress panel available inside PDFLite's window
+            // stack without activating the app or yanking focus from Chrome.
+            panel.orderFront(nil)
+        }
     }
 
     func close() {

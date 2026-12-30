@@ -188,6 +188,15 @@ final class FigurePreviewTests: XCTestCase {
         let cgImage = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
         XCTAssertGreaterThan(cgImage.width, 200)
         XCTAssertTrue(containsNonWhitePixel(cgImage), "Cropped render must capture the blue figure block")
+        for angle in [90, 180, 270] {
+            page.rotation = angle
+            let rotated = try XCTUnwrap(FigurePreviewService.renderRegion(
+                CGRect(x: 130, y: 430, width: 180, height: 100), of: page
+            ))
+            XCTAssertEqual(rotated.size.width, angle == 180 ? 180 : 100, accuracy: 0.01)
+            let pixels = try XCTUnwrap(rotated.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            XCTAssertTrue(containsNonWhitePixel(pixels), "Crop missed the target at \(angle)°")
+        }
     }
 
     private func containsNonWhitePixel(_ image: CGImage) -> Bool {

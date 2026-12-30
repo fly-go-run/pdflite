@@ -1,21 +1,13 @@
 import SwiftUI
 
-/// SwiftUI content of the NSPanel that sits next to the user's text selection. Two modes:
-/// - When the right-side translation Inspector is *closed*, the panel shows action buttons with
-///   labels and a single-line streaming preview (so the user gets feedback without opening the
-///   inspector).
-/// - When the Inspector is *open*, the panel collapses to icon-only buttons and skips the
-///   preview entirely — duplicating the streaming body next to the selection while it's already
-///   showing in the Inspector is just visual noise (per Gemini review + §3.9).
-/// An oversized selection (`SelectionLimits`) replaces the whole action row with a one-line hint:
-/// translate and highlight are refused for it, and copy is dropped too because the snapshot holds
-/// no text for it (⌘C in the PDF view still copies the real selection).
+/// Keep the same text actions when the Inspector opens. Only the inline preview goes away.
 struct SelectionFloatingView: View {
     let translation: TranslationOutput?
     let figureReference: FigureReference?
     let inspectorOpen: Bool
     let isSelectionTooLong: Bool
     let onTranslate: () -> Void
+    let onMark: () -> Void
     let onHighlight: () -> Void
     let onCopy: () -> Void
     let onCancel: () -> Void
@@ -31,106 +23,67 @@ struct SelectionFloatingView: View {
                 actions
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
-        // Opaque, like a system menu: any material over a white page mixes into flat gray, and
-        // its vibrancy washes the labels out to gray as well. White in light mode, dark gray in
-        // dark mode; the hairline and the panel's shadow lift it off the page.
+        .padding(3)
+        .fixedSize()
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5))
-        // Leading-aligned so the card's left edge is the panel's, which the controller puts at
-        // the selection's start.
-        .frame(
-            minWidth: inspectorOpen ? 130 : 220,
-            idealWidth: inspectorOpen ? 180 : 300,
-            maxWidth: inspectorOpen ? 240 : 330,
-            alignment: .leading
-        )
     }
 
-    /// One line, no buttons. The compact (Inspector open) card is only ~180pt wide, so it gets
-    /// the short wording; the Inspector itself carries the full sentence with the limit.
     private var tooLongHint: some View {
         Text(inspectorOpen ? "选区过长，请缩小范围" : "选区过长（超过约 \(SelectionLimits.maxCharacters) 字），请缩小范围")
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
             .lineLimit(1)
-            .truncationMode(.tail)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 4)
+            .frame(height: 26)
+            .padding(.horizontal, 9)
             .help(SelectionLimits.tooLongMessage(for: "翻译"))
     }
 
     private var actions: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            if !inspectorOpen, let translation, shouldShowPreview(translation) {
+        VStack(spacing: 3) {
+            if !inspectorOpen, let translation, translation.isStreaming || translation.errorMessage != nil {
                 preview(for: translation)
-                Divider().opacity(0.55)
+                    .frame(width: 272)
+                    .padding(.horizontal, 9)
+                    .padding(.top, 5)
+                    .padding(.bottom, 3)
+                Divider().opacity(0.55).frame(width: 272)
             }
-            HStack(spacing: 3) {
+            HStack(spacing: 0) {
                 if let figureReference {
-                    // Figure preview always carries its label — an icon alone wouldn't say "Fig 3".
-                    actionButton(
-                        systemName: "eye",
-                        title: "预览 \(figureReference.canonicalLabel)",
-                        helpText: "悬浮预览 \(figureReference.canonicalLabel)（预览窗内可固定对照或跳转）",
-                        action: onJumpToFigure,
-                        forceLabel: true
-                    )
+                    actionButton(figureReference.shortLabel,
+                                 helpText: "预览 \(figureReference.canonicalLabel)（可固定对照或跳转）",
+                                 action: onJumpToFigure)
                     Divider().frame(height: 14)
                 }
-                actionButton(systemName: "character.bubble", title: "翻译",
-                             helpText: "翻译", action: onTranslate)
-                actionButton(systemName: "highlighter", title: "高亮",
-                             helpText: "高亮", action: onHighlight)
-                actionButton(systemName: "doc.on.doc", title: "复制",
-                             helpText: "复制", action: onCopy)
-                if translation?.isStreaming == true {
-                    Divider().frame(height: 14)
-                    actionButton(systemName: "stop.circle", title: "取消",
-                                 helpText: "取消翻译", action: onCancel)
-                }
+                actionButton("翻译", helpText: "翻译", action: onTranslate)
+                actionButton("标记",
+                             helpText: AppShortcuts.shared.helpText("存到页边，保留正文原色", for: .markSelection),
+                             action: onMark)
+                actionButton("高亮", helpText: "高亮", action: onHighlight)
+                actionButton("复制", helpText: "复制", action: onCopy)
                 if translation?.errorMessage != nil {
                     Divider().frame(height: 14)
-                    actionButton(systemName: "arrow.clockwise", title: "重试",
-                                 helpText: "重试翻译", action: onRetry)
+                    actionButton("重试", helpText: "重试翻译", action: onRetry)
+                } else if translation?.isStreaming == true {
+                    Divider().frame(height: 14)
+                    actionButton("取消", helpText: "取消翻译", action: onCancel)
                 }
             }
         }
     }
 
-    private func actionButton(
-        systemName: String,
-        title: String,
-        helpText: String,
-        action: @escaping () -> Void,
-        forceLabel: Bool = false
-    ) -> some View {
-        let showLabel = forceLabel || !inspectorOpen
-        return Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: systemName)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                if showLabel {
-                    Text(title)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, showLabel ? 7 : 5)
-            .padding(.vertical, 4)
-            .contentShape(Rectangle())
+    private func actionButton(_ title: String, helpText: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13))
+                .lineLimit(1)
+                .padding(.horizontal, 9)
+                .frame(minWidth: 45, minHeight: 26)
+                .contentShape(Rectangle())
         }
         .buttonStyle(CardActionButtonStyle())
         .help(helpText)
-    }
-
-    private func shouldShowPreview(_ translation: TranslationOutput) -> Bool {
-        if translation.errorMessage != nil { return true }
-        if translation.isStreaming { return true }
-        return false
     }
 
     @ViewBuilder
@@ -183,13 +136,16 @@ private struct CardActionButtonStyle: ButtonStyle {
 private struct CardActionButtonBody: View {
     let configuration: ButtonStyleConfiguration
     @State private var isHovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         configuration.label
+            .foregroundStyle(Color.primary.opacity(isHovering || configuration.isPressed ? 1 : 0.88))
             .background(
                 RoundedRectangle(cornerRadius: 5)
-                    .fill(Color.primary.opacity(configuration.isPressed ? 0.12 : (isHovering ? 0.06 : 0)))
+                    .fill(Color.primary.opacity(configuration.isPressed ? 0.12 : (isHovering ? 0.07 : 0)))
             )
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.11), value: isHovering)
             .onHover { isHovering = $0 }
     }
 }

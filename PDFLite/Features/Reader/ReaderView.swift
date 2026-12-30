@@ -14,6 +14,11 @@ struct ReaderView: View {
         HStack(spacing: 0) {
             ZStack(alignment: .top) {
                 PDFKitRepresentable(session: session)
+                    .overlay {
+                        if let reading = session.figureReading {
+                            FigureReadingOutline(session: session, reading: reading)
+                        }
+                    }
                     .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
                         handleDrop(providers: providers)
                     }
@@ -48,10 +53,30 @@ struct ReaderView: View {
                 .padding(.top, 12)
             }
             .overlay(alignment: .bottom) {
-                PDFFloatingBar(session: session)
-                    .padding(.bottom, 16)
+                if session.canEnterPage || session.isOverviewGridActive {
+                    PDFFloatingBar(session: session)
+                        .id(session.document.map(ObjectIdentifier.init))
+                }
             }
             .animation(.easeOut(duration: 0.14), value: session.isOverviewGridActive)
+            .overlay { AnnotationReviewOverlay(session: session) }
+            .overlay(alignment: .bottom) {
+                if session.regionArmed || session.regionFeedback != nil {
+                    RegionFeedback(session: session).padding(.bottom, 16)
+                }
+            }
+            .overlay(alignment: .top) {
+                if session.annotationReview != nil, let notice = session.persistenceNotice {
+                    noticeBanner(notice).padding(.top, 48)
+                }
+            }
+            // Bookmarks share the viewport without participating in PDFKit's fit-width layout.
+            .overlay {
+                if !session.highlights.isEmpty && !session.isOverviewGridActive {
+                    BookmarkRail(session: session)
+                        .id(session.documentId)
+                }
+            }
 
             if session.isTranslationInspectorVisible {
                 InspectorResizeDivider(width: $readerSettings.inspectorWidth)
@@ -61,6 +86,12 @@ struct ReaderView: View {
                         NSColorBackground(color: .windowBackgroundColor)
                             .ignoresSafeArea(edges: .bottom)
                     }
+            }
+        }
+        .overlay {
+            if let reading = session.figureReading {
+                FigureReadingPanel(session: session, reading: reading)
+                    .id(ObjectIdentifier(reading))
             }
         }
     }
@@ -105,7 +136,7 @@ struct ReaderView: View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
                 .foregroundStyle(.orange)
-            Text("此 PDF 没有文本层（可能是扫描版），无法选词、翻译和搜索")
+            Text("此 PDF 没有文本层，无法选词和搜索。按 ⇧R 可框选读图。")
                 .font(.system(size: 12))
             BannerCloseButton { session.scannedHintDismissed = true }
         }
@@ -137,15 +168,112 @@ private struct BannerCloseButton: View {
     }
 }
 
-/// Floating capsule at the bottom of the PDF area that hosts page navigation and zoom.
-/// Lives here (not in the window toolbar) so the controls visually anchor to the document
-/// column and don't shift onto the inspector when it opens.
+/// The reference view covers just the visible capsule, not the larger approach area.
+private struct BarBounds: NSViewRepresentable {
+    let session: DocumentSession
+    final class Surface: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+    func makeNSView(context: Context) -> NSView { Surface() }
+    func updateNSView(_ view: NSView, context: Context) { session.pdfView?.floatingBar = view }
+}
+
+/// The passive sensor stays in the PDF column. Only the last 18 pt reveal
+/// controls, but the whole 64 pt strip lets the pointer travel back to them.
 struct PDFFloatingBar: View {
     @Bindable var session: DocumentSession
     @State private var pageInputBuffer: String = ""
     @FocusState private var pageFieldFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.controlActiveState) private var activeState
+    @State private var withdrawal: Task<Void, Never>?
+    @State private var glance: Task<Void, Never>?
+
+    private var expanded: Bool {
+        session.isOverviewGridActive || voiceOver || pageFieldFocused ||
+            session.pageEntryRequested || session.pageControlsVisible
+    }
 
     var body: some View {
+        ZStack(alignment: .bottom) {
+            if !session.isOverviewGridActive && !voiceOver {
+                ReaderPointerTracking(update: track)
+                    .frame(maxWidth: 336).frame(height: 64)
+            }
+            if expanded {
+                controls
+                    .background { if !session.isOverviewGridActive { BarBounds(session: session) } }
+                    .padding(.bottom, session.isOverviewGridActive ? 16 : 12)
+                    .transition(reduced ? .opacity : .offset(y: 5).combined(with: .opacity))
+            } else if glance != nil {
+                Text("\(session.currentPageIndex + 1) / \(session.pageCount)")
+                    .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Color(nsColor: .controlBackgroundColor).opacity(0.94), in: Capsule())
+                    .padding(.bottom, 12)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+                    .transition(.opacity)
+            }
+        }
+        .animation(reduced ? nil : .easeOut(duration: 0.16), value: expanded)
+        .animation(reduced ? nil : .easeOut(duration: 0.12), value: glance != nil)
+        .onChange(of: expanded) { _, shown in
+            if shown { clearGlance() }
+        }
+        .onChange(of: session.currentPageIndex) { _, _ in
+            guard !expanded, !session.hasSelection, NSEvent.pressedMouseButtons == 0 else { return }
+            glance?.cancel()
+            glance = Task {
+                do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+                glance = nil
+            }
+        }
+        .onChange(of: session.hasSelection) { _, selected in
+            if selected { reset() }
+        }
+        .onChange(of: activeState) { _, state in
+            if state == .inactive { reset() }
+        }
+        .onChange(of: session.isOverviewGridActive) { _, _ in reset() }
+        .onDisappear { reset() }
+    }
+
+    private func track(_ point: CGPoint?) {
+        guard let point else {
+            guard session.pageControlsVisible, withdrawal == nil else { return }
+            withdrawal = Task {
+                do { try await Task.sleep(for: .milliseconds(230)) } catch { return }
+                session.pageControlsVisible = false
+                withdrawal = nil
+            }
+            return
+        }
+        if withdrawal != nil {
+            withdrawal?.cancel()
+            withdrawal = nil
+        }
+        guard !session.pageControlsVisible, !session.isViewportScrolling,
+              point.y >= 64 - 18 || pageFieldFocused || session.pageEntryRequested else { return }
+        session.pageControlsVisible = true
+    }
+
+    private func clearGlance() {
+        glance?.cancel()
+        glance = nil
+    }
+
+    private func reset() {
+        clearGlance()
+        withdrawal?.cancel()
+        withdrawal = nil
+        session.pageControlsVisible = false
+        session.pageEntryRequested = false
+        pageFieldFocused = false
+    }
+
+    private var controls: some View {
         HStack(spacing: 8) {
             if session.isOverviewGridActive {
                 overviewBarContent
@@ -153,8 +281,8 @@ struct PDFFloatingBar: View {
                 readingBarContent
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
         // Avoid live `.ultraThinMaterial` backdrop blur directly over the scrolling PDFView:
         // a crisp translucent surface eliminates 120 Hz WindowServer Gaussian blur re-sampling.
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.94), in: Capsule())
@@ -274,16 +402,22 @@ struct PDFFloatingBar: View {
             .focused($pageFieldFocused)
             .padding(.horizontal, 4)
             .padding(.vertical, 2)
-            .background(Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
-            .onSubmit {
-                commitPageInput()
+            .background(Color.secondary.opacity(pageFieldFocused ? 0.15 : 0.07), in: RoundedRectangle(cornerRadius: 4))
+            .accessibilityLabel("前往页码")
+            .onSubmit { finishPageInput(commit: true) }
+            .onExitCommand { finishPageInput(commit: false) }
+            .onChange(of: session.pageEntryRequested, initial: true) { _, requested in
+                if requested { pageFieldFocused = true }
             }
             .onChange(of: pageFieldFocused) { _, focused in
-                if !focused { syncPageInput() }
+                if !focused {
+                    session.pageEntryRequested = false
+                    syncPageInput()
+                }
             }
             .onAppear { syncPageInput() }
             .onChange(of: session.currentPageIndex) { _, _ in
-                syncPageInput()
+                if !pageFieldFocused { syncPageInput() }
             }
     }
 
@@ -291,14 +425,20 @@ struct PDFFloatingBar: View {
         pageInputBuffer = "\(session.currentPageIndex + 1)"
     }
 
-    private func commitPageInput() {
-        guard let n = Int(pageInputBuffer.trimmingCharacters(in: .whitespaces)) else {
-            syncPageInput()
-            return
+    private func finishPageInput(commit: Bool) {
+        if commit, let n = Int(pageInputBuffer.trimmingCharacters(in: .whitespaces)) {
+            session.goToPage(max(1, min(session.pageCount, n)) - 1)
         }
-        let target = max(1, min(session.pageCount, n)) - 1
-        session.goToPage(target)
         syncPageInput()
+        session.pageControlsVisible = false
+        session.pageEntryRequested = false
+        // Transfer focus once. Writing false to FocusState as well would
+        // enqueue a second makeFirstResponder(nil) after the transfer.
+        DispatchQueue.main.async { [weak session] in
+            guard let session, session.canEnterPage, !session.pageEntryRequested,
+                  let pdf = session.pdfView else { return }
+            pdf.window?.makeFirstResponder(pdf)
+        }
     }
 }
 

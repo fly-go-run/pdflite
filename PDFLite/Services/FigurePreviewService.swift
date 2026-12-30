@@ -10,6 +10,7 @@ struct FigurePreviewContent {
     let reference: FigureReference
     let pageIndex: Int
     let cropImage: NSImage
+    let cropRect: CGRect
     var fullPageImage: NSImage?
     let destination: PDFDestination?
     let captionSnippet: String?
@@ -310,6 +311,7 @@ enum FigurePreviewService {
             reference: reference,
             pageIndex: pageIndex,
             cropImage: cropImage,
+            cropRect: rect.intersection(pageBounds),
             fullPageImage: nil,
             destination: destination,
             captionSnippet: captionLayout?.snippet
@@ -405,7 +407,7 @@ enum FigurePreviewService {
     /// Render a region (in PDF page cropBox coordinates) to a crisp `NSImage` using
     /// `PDFPage.draw(with:to:)`
     /// (https://developer.apple.com/documentation/pdfkit/pdfpage/draw(with:to:)).
-    @MainActor
+    /// The caller owns the page exclusively, either on main or in the isolated shelf renderer.
     static func renderRegion(
         _ region: CGRect,
         of page: PDFPage,
@@ -418,10 +420,11 @@ enum FigurePreviewService {
 
         // Render at high-DPI (at least 2× PDF points) while respecting the pixel budget.
         let targetScale = max(backingScale, 2.0)
-        let fitScale = min(maxDimension / clamped.width, maxDimension / clamped.height)
+        let display = clamped.applying(page.transform(for: .cropBox)).standardized
+        let fitScale = min(maxDimension / display.width, maxDimension / display.height)
         let renderScale = min(targetScale, fitScale)
-        let pixelWidth = max(1, Int((clamped.width * renderScale).rounded()))
-        let pixelHeight = max(1, Int((clamped.height * renderScale).rounded()))
+        let pixelWidth = max(1, Int((display.width * renderScale).rounded()))
+        let pixelHeight = max(1, Int((display.height * renderScale).rounded()))
 
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(
@@ -441,16 +444,13 @@ enum FigurePreviewService {
         ctx.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
 
         ctx.saveGState()
-        ctx.scaleBy(x: CGFloat(pixelWidth) / clamped.width, y: CGFloat(pixelHeight) / clamped.height)
-        // `PDFPage.draw(with: .cropBox, to:)` maps `cropBox.origin` to `(0, 0)` in context space.
-        ctx.translateBy(
-            x: -(clamped.origin.x - cropBox.origin.x),
-            y: -(clamped.origin.y - cropBox.origin.y)
-        )
+        ctx.scaleBy(x: CGFloat(pixelWidth) / display.width, y: CGFloat(pixelHeight) / display.height)
+        // Match PDFPage.draw's crop offset and quarter-turn before clipping to the saved region.
+        ctx.translateBy(x: -display.minX, y: -display.minY)
         page.draw(with: .cropBox, to: ctx)
         ctx.restoreGState()
 
         guard let cgImage = ctx.makeImage() else { return nil }
-        return NSImage(cgImage: cgImage, size: NSSize(width: clamped.width, height: clamped.height))
+        return NSImage(cgImage: cgImage, size: display.size)
     }
 }

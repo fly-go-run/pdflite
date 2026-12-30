@@ -212,7 +212,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 enum DocumentOpener {
     private static let logger = Logger(subsystem: "com.pdflite.app", category: "DocumentOpener")
-    private static var pendingURLs: [URL] = []
+    private struct PendingOpen {
+        let url: URL
+        var recall: RecallEntry?
+        weak var origin: DocumentSession?
+        var originURL: URL?
+    }
+    private static var pendingOpens: [PendingOpen] = []
     private static var pendingWindowCount = 0
     private static var handlers: [() -> DocumentSession?] = []
     /// True while a bootstrap window request is in flight — window materialization takes
@@ -221,10 +227,66 @@ enum DocumentOpener {
     /// Spawns a fresh reader window (wired to SwiftUI's openWindow by ReaderWindowView).
     static var spawnWindow: (() -> Void)?
 
+    static func applyRecallStar(_ entry: RecallEntry, value: Bool) {
+        for reader in liveSessions() { reader.applyRecallStar(entry, value: value) }
+    }
+
+    /// Explicit "去原文" only. The shelf's preview never registers a new reader.
+    static func openRecall(_ entry: RecallEntry, from shelf: DocumentSession) {
+        let url = entry.source.url.standardizedFileURL
+        let existing = liveSessions().first { $0.requestedURL == url }
+        if let existing, existing !== shelf,
+           existing.isVisitingRecall || !existing.canVisitRecall || existing.pdfView?.regionCapture.dragging == true {
+            (shelf.recallVisit ?? shelf.recall).failure = "原文窗口暂时无法跳转，请先回到该窗口的阅读视图。"
+            return
+        }
+        if let visit = shelf.recallVisit {
+            if shelf.requestedURL == url {
+                shelf.endRecallVisit()
+                shelf.requestRecallJump(entry)
+            } else if let existing {
+                shelf.endRecallVisit()
+                existing.setReadingOrigin(shelf)
+                existing.requestRecallJump(entry)
+                existing.hostWindow?.makeKeyAndOrderFront(nil)
+            } else {
+                guard FileManager.default.fileExists(atPath: url.path) else {
+                    visit.failure = "找不到原文，请重新定位 PDF。"
+                    return
+                }
+                guard spawnWindow != nil, !pendingOpens.contains(where: { $0.url == url }) else {
+                    visit.failure = "暂时无法打开原文，请稍后重试。"
+                    return
+                }
+                pendingOpens.append(PendingOpen(url: url, recall: entry, origin: shelf,
+                                                originURL: shelf.requestedURL))
+                shelf.endRecallVisit()
+                spawnPendingWindows()
+            }
+            return
+        }
+        let reader = existing ?? shelf
+        if reader === shelf {
+            guard shelf.canAcceptOpen else {
+                shelf.recall.failure = "窗口正在打开其他文件，请稍后重试。"
+                return
+            }
+            shelf.openDocument(url: url)
+            guard shelf.requestedURL == url else { return }
+        } else {
+            // The original shelf stays mounted. Keep its scroll position and filters.
+            reader.setReadingOrigin(nil)
+            reader.recallOrigin = shelf
+            shelf.recall.previewID = nil
+        }
+        reader.requestRecallJump(entry)
+        reader.hostWindow?.makeKeyAndOrderFront(nil)
+    }
+
     static func requestOpen(url: URL, preferring preferred: DocumentSession? = nil) {
         let standardized = url.standardizedFileURL
         pruneHandlers()
-        logger.info("requestOpen \(standardized.lastPathComponent, privacy: .public): sessions=\(liveSessions().count) pending=\(pendingURLs.count) spawnWired=\(spawnWindow != nil)")
+        logger.info("requestOpen \(standardized.lastPathComponent, privacy: .public): sessions=\(liveSessions().count) pending=\(pendingOpens.count) spawnWired=\(spawnWindow != nil)")
 
         // Already open in some window? Focus it instead of opening a duplicate.
         if let existing = liveSessions().first(where: { $0.requestedURL == standardized }) {
@@ -232,7 +294,7 @@ enum DocumentOpener {
             return
         }
 
-        guard !pendingURLs.contains(standardized) else { return }
+        guard !pendingOpens.contains(where: { $0.url == standardized }) else { return }
         let available = preferred.flatMap { $0.canAcceptOpen ? $0 : nil }
             ?? liveSessions().first(where: { $0.canAcceptOpen })
         if let empty = available {
@@ -241,7 +303,7 @@ enum DocumentOpener {
             return
         }
 
-        pendingURLs.append(standardized)
+        pendingOpens.append(PendingOpen(url: standardized))
         if spawnWindow != nil {
             spawnPendingWindows()
         } else {
@@ -267,7 +329,7 @@ enum DocumentOpener {
     /// materializes a reader window — even when openWindow isn't wired up yet.
     private static func bootstrapWindowIfNeeded() {
         pruneHandlers()
-        logger.info("bootstrapWindowIfNeeded: sessions=\(liveSessions().count) pending=\(pendingURLs.count) inFlight=\(bootstrapInFlight)")
+        logger.info("bootstrapWindowIfNeeded: sessions=\(liveSessions().count) pending=\(pendingOpens.count) inFlight=\(bootstrapInFlight)")
         guard liveSessions().isEmpty, !bootstrapInFlight,
               let url = URL(string: "pdflite://reader") else { return }
         bootstrapInFlight = true
@@ -305,14 +367,20 @@ enum DocumentOpener {
         handlers.append({ [weak session] in session })
         pendingWindowCount = max(0, pendingWindowCount - 1)
         bootstrapInFlight = false
-        logger.info("register: sessions=\(handlers.count) canAccept=\(session.canAcceptOpen) pending=\(pendingURLs.count)")
+        logger.info("register: sessions=\(handlers.count) canAccept=\(session.canAcceptOpen) pending=\(pendingOpens.count)")
         AppFocusState.shared.activate(session)
         // Drain any pending URL into the new session if it's empty. URLs can queue up before
         // any window exists (cold launch with documents while the app starts in the
         // background), so after taking one, keep spawning windows until the queue is empty.
-        if session.canAcceptOpen, !pendingURLs.isEmpty {
-            let url = pendingURLs.removeFirst()
-            session.openDocument(url: url)
+        if session.canAcceptOpen, !pendingOpens.isEmpty {
+            let request = pendingOpens.removeFirst()
+            session.openDocument(url: request.url)
+            if let entry = request.recall {
+                if let source = request.origin, source.requestedURL == request.originURL {
+                    session.setReadingOrigin(source)
+                }
+                session.requestRecallJump(entry)
+            }
             // A sibling empty window created in the same launch burst may hold key status —
             // surface the tab that actually has the document.
             DispatchQueue.main.async { [weak session] in
@@ -332,7 +400,7 @@ enum DocumentOpener {
 
     private static func spawnPendingWindows() {
         guard let spawnWindow else { return }
-        while pendingWindowCount < pendingURLs.count {
+        while pendingWindowCount < pendingOpens.count {
             pendingWindowCount += 1
             spawnWindow()
         }

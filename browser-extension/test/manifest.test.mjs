@@ -7,10 +7,10 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const manifest = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
 
-test("manifest is MV3 1.1.0 and asks for no new permissions", () => {
+test("manifest is MV3 1.2.0 and asks only for activeTab-scoped permissions (no host access)", () => {
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, "1.1.0");
-  assert.deepEqual([...manifest.permissions].sort(), ["activeTab", "contextMenus"]);
+  assert.equal(manifest.version, "1.2.0");
+  assert.deepEqual([...manifest.permissions].sort(), ["activeTab", "contextMenus", "scripting"]);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.optional_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
@@ -40,8 +40,7 @@ test("icons are real PNGs at the declared sizes and wired into the toolbar actio
   }
 });
 
-test("keyboard shortcut is the toolbar action", () => {
-  const command = manifest.commands._execute_action;
-  assert.ok(command);
-  assert.equal(command.suggested_key.default, "Alt+Shift+P");
+test("keyboard shortcuts cover foreground action and background queueing", () => {
+  assert.equal(manifest.commands._execute_action?.suggested_key?.default, "Alt+Shift+P");
+  assert.equal(manifest.commands["open-in-background"]?.suggested_key?.default, "Alt+Shift+B");
 });

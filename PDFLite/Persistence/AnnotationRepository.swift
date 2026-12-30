@@ -6,8 +6,70 @@ final class AnnotationRepository: Sendable {
 
     private let db: Database
 
+    func resizeRegion(documentId: Int64, groupId: String, rect: CGRect) async throws {
+        let bounds = try AnnotationRectCoder.encode([rect])
+        try await db.writer.write { db in
+            let count = try AnnotationRecord
+                .filter(Column("document_id") == documentId && Column("group_id") == groupId)
+                .filter(Column("annotation_type") == "region")
+                .updateAll(db, Column("bounds_json").set(to: bounds), Column("updated_at").set(to: Date()))
+            guard count == 1 else {
+                throw RecordError.recordNotFound(databaseTableName: "annotations", key: ["group_id": groupId.databaseValue])
+            }
+        }
+    }
+
+    func setImportant(_ value: Bool, documentId: Int64, groupId: String) async throws {
+        try await db.writer.write { db in
+            let count = try AnnotationRecord
+                .filter(Column("document_id") == documentId && Column("group_id") == groupId)
+                .updateAll(db, Column("is_important").set(to: value), Column("updated_at").set(to: Date()))
+            guard count > 0 else {
+                throw RecordError.recordNotFound(databaseTableName: "annotations", key: ["group_id": groupId.databaseValue])
+            }
+        }
+    }
+
     init(database: Database = .shared) {
         db = database
+    }
+
+    /// The recent-file list is capped and can be cleared independently of the marks.
+    func recallChanges(recentPaths: [String]? = nil) -> AsyncValueObservation<[RecallEntry]> {
+        ValueObservation.tracking { db -> [RecallEntry] in
+            let sources: [RecallSource]
+            if let recentPaths {
+                // A replaced file can leave several historical documents at one path.
+                // Match the most recent reading-progress record, even when it has no marks.
+                let docs = try DocumentRecord.filter(recentPaths.contains(Column("file_url")))
+                    .order(Column("updated_at").desc, Column("id").desc).fetchAll(db)
+                var seen = Set<String>()
+                sources = docs.compactMap { doc in
+                    guard let id = doc.id, seen.insert(doc.fileURL).inserted else { return nil }
+                    return RecallSource(id: id, hash: doc.fileHash, path: doc.fileURL, title: doc.title)
+                }
+            } else {
+                sources = try RecallSource.fetchAll(db, sql: """
+                    SELECT id, file_hash AS hash, file_url AS path, title
+                    FROM documents WHERE id IN (SELECT document_id FROM annotations)
+                    """)
+            }
+            var query = AnnotationRecord
+                .filter(["region", "highlight", "mark"].contains(Column("annotation_type")))
+            if recentPaths != nil { query = query.filter(sources.map(\.id).contains(Column("document_id"))) }
+            let records = try query.order(Column("page_index"), Column("created_at")).fetchAll(db)
+            return RecallEntry.collect(sources: sources, records: records)
+        }.values(in: db.writer, bufferingPolicy: .bufferingNewest(1))
+    }
+
+    func relocate(_ source: RecallSource, to url: URL) async throws {
+        try await db.writer.write { db in
+            try db.execute(sql: """
+                UPDATE documents SET file_url = ?, updated_at = ?
+                WHERE id = ? AND file_hash = ? AND file_url = ?
+                """, arguments: [url.path, Date(), source.id, source.hash, source.path])
+            guard db.changesCount == 1 else { throw RecallFileError.changed }
+        }
     }
 
     func list(forDocumentId documentId: Int64) async throws -> [AnnotationRecord] {

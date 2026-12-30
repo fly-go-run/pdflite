@@ -240,19 +240,34 @@ final class RemoteOpenModelTests: XCTestCase {
     // MARK: deep link parsing
 
     func testDeepLinkParsingWithAndWithoutTitle() throws {
-        func link(_ s: String) throws -> (target: String, title: String?)? {
+        func link(_ s: String) throws -> RemoteOpenPanelController.DeepLinkRequest? {
             RemoteOpenPanelController.parseDeepLink(try XCTUnwrap(URL(string: s)))
         }
 
-        // Backward compatible: no title param.
+        // Backward compatible: no title param, foreground by default.
         let plain = try XCTUnwrap(link("pdflite://open?url=https%3A%2F%2Farxiv.org%2Fabs%2F2510.26692"))
         XCTAssertEqual(plain.target, "https://arxiv.org/abs/2510.26692")
+        XCTAssertEqual(plain.targets, ["https://arxiv.org/abs/2510.26692"])
         XCTAssertNil(plain.title)
+        XCTAssertFalse(plain.background)
 
         // Title is percent-decoded; "&" inside it does not split the query.
         let titled = try XCTUnwrap(link(
             "pdflite://open?url=https%3A%2F%2Farxiv.org%2Fabs%2F2510.26692&title=%5B2510.26692%5D%20Kimi%20Linear%20%26%20More"))
         XCTAssertEqual(titled.title, "[2510.26692] Kimi Linear & More")
+        XCTAssertFalse(titled.background)
+
+        // Background flag.
+        let bg = try XCTUnwrap(link(
+            "pdflite://open?url=https%3A%2F%2Farxiv.org%2Fabs%2F2510.26692&background=1"))
+        XCTAssertTrue(bg.background)
+
+        // Repeated url= parameters support batch opening and ignore any stray title=.
+        let batch = try XCTUnwrap(link(
+            "pdflite://open?url=https%3A%2F%2Fa.example%2F1.pdf&url=https%3A%2F%2Fb.example%2F2.pdf&title=Ignored&background=true"))
+        XCTAssertEqual(batch.targets, ["https://a.example/1.pdf", "https://b.example/2.pdf"])
+        XCTAssertNil(batch.title)
+        XCTAssertTrue(batch.background)
 
         // The target's own query string survives.
         let nested = try XCTUnwrap(link("pdflite://open?url=https%3A%2F%2Fexample.com%2Fa%3Fx%3D1%26y%3D2"))
@@ -270,5 +285,36 @@ final class RemoteOpenModelTests: XCTestCase {
         XCTAssertEqual(model.submit(raw: "https://example.com/a.pdf", title: "paper.pdf"), .started)
         try await waitUntil("a") { stub.started == ["a.pdf"] }
         XCTAssertEqual(stub.title(for: "a.pdf"), .some(nil), "filename-like title is dropped")
+    }
+
+    func testLocalFilePDFOpensDirectlyWithoutDownloadingAndRejectsInvalidFiles() throws {
+        let model = makeModel()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pdflite-local-open-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pdfURL = dir.appendingPathComponent("MiniMax M4 Report.pdf")
+        try Data("%PDF-1.7\n%%EOF".utf8).write(to: pdfURL)
+
+        XCTAssertEqual(model.submit(raw: pdfURL.absoluteString), .openedExisting)
+        XCTAssertEqual(opened, [pdfURL.standardizedFileURL])
+        XCTAssertTrue(stub.started.isEmpty)
+        XCTAssertFalse(model.isDownloading)
+
+        // Non-PDF content with .pdf extension is rejected.
+        let fakePDF = dir.appendingPathComponent("fake.pdf")
+        try Data("<html>not a pdf</html>".utf8).write(to: fakePDF)
+        XCTAssertEqual(model.submit(raw: fakePDF.absoluteString), .invalid)
+        XCTAssertNotNil(model.inputError)
+
+        // Non-PDF extension is rejected.
+        let txtURL = dir.appendingPathComponent("notes.txt")
+        try Data("%PDF-1.7\n%%EOF".utf8).write(to: txtURL)
+        XCTAssertEqual(model.submit(raw: txtURL.absoluteString), .invalid)
+
+        // Missing file is rejected.
+        let missing = dir.appendingPathComponent("missing.pdf")
+        XCTAssertEqual(model.submit(raw: missing.absoluteString), .invalid)
     }
 }

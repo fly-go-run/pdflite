@@ -12,6 +12,20 @@ final class ReadingThemeTests: XCTestCase {
         UserDefaults.standard.removePersistentDomain(forName: suite)
     }
 
+    func testBookmarkVisibilityPersistsIndependentlyOfTheme() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let settings = ReaderSettings(defaults: defaults)
+        XCTAssertEqual(settings.bookmarkVisibility, .trace)
+        settings.bookmarkVisibility = .hidden
+        settings.readingTheme = .warm
+        let restored = ReaderSettings(defaults: defaults)
+        XCTAssertEqual(restored.bookmarkVisibility, .hidden)
+        restored.bookmarkVisibility = .trace
+        XCTAssertEqual(ReaderSettings(defaults: defaults).bookmarkVisibility, .trace)
+        defaults.set("unknown", forKey: "pdflite.bookmarkVisibility")
+        XCTAssertEqual(ReaderSettings(defaults: defaults).bookmarkVisibility, .trace)
+    }
+
     func testPreferenceSlotsAndIndependentDimmingSurviveRelaunch() throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         let settings = ReaderSettings(defaults: defaults)

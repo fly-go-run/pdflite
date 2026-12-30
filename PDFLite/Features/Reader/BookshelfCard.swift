@@ -4,6 +4,7 @@ import SwiftUI
 struct BookshelfCard: View {
     let recent: RecentFile
     var progress: DocumentRepository.ReadingProgress? = nil
+    var compact = false
     /// The window is already opening a file. Clicking another card meanwhile would route the
     /// second open into a new window, so the card is inert until the first open settles.
     var isOpeningDocument: Bool = false
@@ -34,26 +35,27 @@ struct BookshelfCard: View {
         // A real Button (not onTapGesture) so the card is keyboard-focusable (Tab + Space/Return)
         // and reads as a proper element to VoiceOver.
         Button(action: openAction) {
-            VStack(alignment: .leading, spacing: 6) {
-                cover
-                // Two lines, cut at the end: a paper title is read from its start, and a
-                // middle cut used to keep the arXiv id while dropping the title.
-                Text(recent.shelfTitle)
-                    .font(.system(size: 12))
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .foregroundStyle(.primary)
-                if hasTimestamp || progressPercent != nil {
-                    metaLine
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+            if compact {
+                HStack(spacing: 16) {
+                    cover
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(recent.shelfTitle).font(.body.weight(.medium))
+                            .lineLimit(2).multilineTextAlignment(.leading)
+                        HStack(spacing: 10) {
+                            if let progress, progress.fraction != nil {
+                                Text("读到第 \(progress.lastPage + 1) 页").fixedSize()
+                            }
+                            if hasTimestamp { Text(recent.lastOpenedAt, format: .relative(presentation: .named)) }
+                        }
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
                 }
+                .padding(.vertical, 12).padding(.trailing, 18)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            } else {
+                card
             }
-            .frame(width: 130, alignment: .leading)
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isOpeningDocument)
@@ -80,6 +82,29 @@ struct BookshelfCard: View {
         }
     }
 
+    private var card: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            cover
+            // Two lines, cut at the end: a paper title is read from its start, and a
+            // middle cut used to keep the arXiv id while dropping the title.
+            Text(recent.shelfTitle)
+                .font(.system(size: 12))
+                .lineLimit(2)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(.primary)
+            if hasTimestamp || progressPercent != nil {
+                metaLine
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+        }
+        .frame(width: 130, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
     private var cover: some View {
         ZStack {
             if let thumbnail {
@@ -95,7 +120,7 @@ struct BookshelfCard: View {
                     .foregroundStyle(.tertiary)
             }
         }
-        .frame(width: 130, height: 170)
+        .frame(width: compact ? 54 : 130, height: compact ? 70 : 170)
         .overlay(alignment: .bottom) {
             if let fraction = progress?.fraction {
                 GeometryReader { geo in
